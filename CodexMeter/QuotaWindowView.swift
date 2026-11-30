@@ -23,8 +23,9 @@ struct GeminiModelsSection: View {
     let onPaceMarkerHoverChange: (String?, Bool) -> Void
     let cliLastCheckedAt: Date?
     let showsAccountSummary: Bool
+    let compact: Bool
 
-    /// 刷新检查时刻与真实额度观测分开；弹窗上层已展示额度账号时可隐藏卡片内重复身份。
+    /// 刷新检查时刻与真实额度观测分开；弹窗紧凑模式隐藏冗长说明，设置页展示完整诊断信息。
     init(
         geminiSettings: GeminiModelsSettings,
         displaySettings: MenuBarDisplaySettings,
@@ -35,7 +36,8 @@ struct GeminiModelsSection: View {
         resetTimeDisplayStyle: ResetTimeDisplayStyle,
         onPaceMarkerHoverChange: @escaping (String?, Bool) -> Void,
         cliLastCheckedAt: Date? = nil,
-        showsAccountSummary: Bool = true
+        showsAccountSummary: Bool = true,
+        compact: Bool = true
     ) {
         self.geminiSettings = geminiSettings
         self.displaySettings = displaySettings
@@ -47,6 +49,7 @@ struct GeminiModelsSection: View {
         self.onPaceMarkerHoverChange = onPaceMarkerHoverChange
         self.cliLastCheckedAt = cliLastCheckedAt
         self.showsAccountSummary = showsAccountSummary
+        self.compact = compact
     }
 
     /// 只显示当前设置接受的额度来源；即使本地读成功也沿用回调实际观测，不重置旧时间。
@@ -118,27 +121,23 @@ struct GeminiModelsSection: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 Label(AppLocalization.string(geminiSettings.usesCLIStatusline
-                      ? "等待官方 CLI Statusline 额度快照。请保持 CLI 运行并正常刷新额度。"
+                      ? "暂无 Antigravity 额度快照，请点击刷新或确认已登录官方 agy CLI。"
                       : "等待 Antigravity 配额刷新。"), systemImage: "arrow.triangle.2.circlepath")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if geminiSettings.usesCLIStatusline {
+            if geminiSettings.usesCLIStatusline, !compact {
                 if snapshot == nil {
-                    Text("CLI Statusline · \(AppLocalization.string("最近采集")) —")
+                    Text("CLI 实时额度 · \(AppLocalization.string("最近采集")) —")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 Text(cliCheckText)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Text(antigravityText(antigravityLocalCheckExplanation.chinese, antigravityLocalCheckExplanation.english))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(antigravityText("额度由 CLI 实际观测产生；桌面单独使用或 CLI 空闲时可能未更新，正常使用 /usage 可促发更新。", "Quota changes only with actual CLI observations. Desktop-only use or idle CLI can leave it stale; normal /usage may prompt an update."))
+                Text(antigravityText("自动档每 5 分钟通过官方 agy CLI 静默刷新，手动档点击「刷新」立即拉取；不发消息、不消耗额度。", "Automatic mode refreshes via official agy CLI every 5 minutes; manual mode refreshes on click without sending prompts or using quota."))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

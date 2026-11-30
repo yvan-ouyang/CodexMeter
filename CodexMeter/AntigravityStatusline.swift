@@ -23,6 +23,7 @@ struct AntigravityStatuslineFrame: Codable, Equatable {
 /// 本地数据或配置操作失败时的有限可解释原因；避免把原始输入/登录材料写到日志或界面。
 enum AntigravityStatuslineError: LocalizedError {
     case invalidSnapshot, invalidFile, busy, invalidConfiguration, configurationConflict, configurationChanged, missingCapability
+    case cliNotInstalled, refreshTimedOut, refreshFailed
 
     var errorDescription: String? {
         switch self {
@@ -33,6 +34,9 @@ enum AntigravityStatuslineError: LocalizedError {
         case .configurationConflict: return "已有其他 Statusline 配置，CodexMeter 不会覆盖它。"
         case .configurationChanged: return "CLI 配置在编辑期间已变化，请重试。"
         case .missingCapability: return "当前 CodexMeter 安装包缺少 Statusline 回调入口。"
+        case .cliNotInstalled: return "未找到官方 agy CLI，请先安装并完成登录。"
+        case .refreshTimedOut: return "刷新 Antigravity 额度超时，请确认 agy CLI 已登录且网络正常。"
+        case .refreshFailed: return "未能从官方 agy CLI 获取有效额度，请确认已完成登录。"
         }
     }
 }
@@ -140,9 +144,10 @@ struct AntigravityStatuslineStore {
     }
 
     /// 接受一份合法回调，串行判断账号/空帧后原子保存；返回是否真的更新了本地观测。
+    /// 主动短时探针在 initializing 阶段可能暂缺 plan_tier，仅在显式开启 preserveSameAccountPlan 且邮箱一致时保留原套餐名。
     @discardableResult
-    func receive(_ data: Data, at capturedAt: Date = Date()) throws -> Bool {
-        guard let frame = Self.parse(data, at: capturedAt) else { return false }
+    func receive(_ data: Data, at capturedAt: Date = Date(), preserveSameAccountPlan: Bool = false) throws -> Bool {
+        guard let parsed = Self.parse(data, at: capturedAt) else { return false }
         try validateSnapshotParents()
         let directory = snapshotURL.deletingLastPathComponent()
         try AntigravityStatuslineFiles.directory(directory, privateMode: true)
@@ -164,10 +169,21 @@ struct AntigravityStatuslineStore {
         }
         defer { _ = flock(fd, LOCK_UN) }
         let previous = try? load()
-        if frame.buckets.isEmpty {
+        if parsed.buckets.isEmpty {
             // 初始化未给新账号时不覆盖旧观测；已知账号切换必须清掉不可归属的旧数据。
-            guard let email = frame.accountEmail, email != previous?.accountEmail else { return false }
+            guard let email = parsed.accountEmail, email != previous?.accountEmail else { return false }
         }
+        let resolvedPlan: String?
+        if parsed.planName != nil {
+            resolvedPlan = parsed.planName
+        } else if preserveSameAccountPlan, !parsed.buckets.isEmpty,
+                  let email = parsed.accountEmail, email == previous?.accountEmail {
+            resolvedPlan = previous?.planName
+        } else {
+            resolvedPlan = nil
+        }
+        let frame = AntigravityStatuslineFrame(schemaVersion: parsed.schemaVersion, capturedAt: parsed.capturedAt,
+            accountEmail: parsed.accountEmail, planName: resolvedPlan, buckets: parsed.buckets)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         try AntigravityStatuslineFiles.write(encoder.encode(frame), to: snapshotURL, mode: 0o600)
@@ -185,7 +201,7 @@ struct AntigravityStatuslineStore {
     }
 
     /// 只解析官方声明的 product、quota、套餐/账号与真实数值；不执行或保留其他输入字段。
-    private static func parse(_ data: Data, at capturedAt: Date) -> AntigravityStatuslineFrame? {
+    static func parse(_ data: Data, at capturedAt: Date) -> AntigravityStatuslineFrame? {
         guard data.count <= maximumInputBytes, capturedAt.timeIntervalSince1970.isFinite,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               root["product"] as? String == "antigravity" else { return nil }
@@ -439,9 +455,314 @@ enum AntigravityStatuslineInstaller {
     }
 }
 
+/// 通过官方 `agy` CLI 的会话级 `--settings` 短时拉起并收取最新 Statusline 额度帧；
+/// 不发送模型消息、不修改全局 CLI 配置、不触碰认证文件，收到有效配额后立即终止整个子进程组并清理临时目录。
+struct AntigravityStatuslineCLIProber {
+    static let defaultTimeoutSeconds: TimeInterval = 12.0
+    private static let partialSettleSeconds: TimeInterval = 0.35
+    private static let terminationGraceSeconds: TimeInterval = 1.5
+
+    let executableURL: URL?
+    let homeDirectory: URL
+    let environment: [String: String]
+    let timeoutSeconds: TimeInterval
+
+    /// 允许测试注入模拟可执行文件与隔离目录；运行期默认自动探测本机官方 `agy` 安装位置。
+    init(
+        executableURL: URL? = nil,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        timeoutSeconds: TimeInterval = AntigravityStatuslineCLIProber.defaultTimeoutSeconds
+    ) {
+        self.executableURL = executableURL
+        self.homeDirectory = homeDirectory
+        self.environment = environment
+        self.timeoutSeconds = max(0.5, timeoutSeconds)
+    }
+
+    /// 解析官方 `agy` 可执行路径；显式覆盖常见用户安装目录，避免 macOS GUI 进程缺少 `~/.local/bin` 导致找不到命令。
+    func resolveExecutable() -> URL? {
+        if let explicit = executableURL {
+            return FileManager.default.isExecutableFile(atPath: explicit.path) ? explicit : nil
+        }
+        var candidates: [URL] = [
+            homeDirectory.appendingPathComponent(".local/bin/agy"),
+            URL(fileURLWithPath: "/opt/homebrew/bin/agy"),
+            URL(fileURLWithPath: "/usr/local/bin/agy")
+        ]
+        if let rawPath = environment["PATH"] {
+            for entry in rawPath.split(separator: ":") {
+                let dir = String(entry).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !dir.isEmpty else { continue }
+                candidates.append(URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent("agy"))
+            }
+        }
+        var seen = Set<String>()
+        for url in candidates {
+            let path = url.standardizedFileURL.path
+            guard seen.insert(path).inserted else { continue }
+            if FileManager.default.isExecutableFile(atPath: path) {
+                return URL(fileURLWithPath: path)
+            }
+        }
+        return nil
+    }
+
+    /// 启动隔离 PTY 会话获取最新有效额度，写入独立快照后返回最新帧；超时、取消或退出无有效帧时抛错且不破坏旧快照。
+    @discardableResult
+    func probe(
+        store: AntigravityStatuslineStore = AntigravityStatuslineStore(),
+        now: () -> Date = { Date() },
+        isCancelled: () -> Bool = { false }
+    ) throws -> AntigravityStatuslineFrame {
+        guard let binary = resolveExecutable() else {
+            throw AntigravityStatuslineError.cliNotInstalled
+        }
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codexmeter-agy-probe-\(UUID().uuidString)", isDirectory: true)
+        let cwdDir = tempRoot.appendingPathComponent("cwd", isDirectory: true)
+        let framesDir = tempRoot.appendingPathComponent("frames", isDirectory: true)
+        let captureScript = tempRoot.appendingPathComponent("capture.sh")
+        let settingsFile = tempRoot.appendingPathComponent("settings.json")
+
+        try FileManager.default.createDirectory(at: cwdDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        try FileManager.default.createDirectory(at: framesDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let quotedFramesDir = Self.shellQuoted(framesDir.path)
+        let scriptText = "#!/bin/sh\nset -e\ntmp=\(quotedFramesDir)/.tmp.$$\n/bin/cat > \"$tmp\"\n/bin/mv \"$tmp\" \(quotedFramesDir)/frame.$$.json\n"
+        try AntigravityStatuslineFiles.write(Data(scriptText.utf8), to: captureScript, mode: 0o700)
+
+        let settingsObject: [String: Any] = [
+            "statusLine": [
+                "type": "command",
+                "command": Self.shellQuoted(captureScript.path),
+                "enabled": true,
+                "stack_with_default": true
+            ]
+        ]
+        let settingsData = try JSONSerialization.data(withJSONObject: settingsObject, options: [.sortedKeys])
+        try AntigravityStatuslineFiles.write(settingsData, to: settingsFile, mode: 0o600)
+
+        var masterFD: Int32 = -1
+        var slaveFD: Int32 = -1
+        var windowSize = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0)
+        guard openpty(&masterFD, &slaveFD, nil, nil, &windowSize) == 0, masterFD >= 0, slaveFD >= 0 else {
+            throw AntigravityStatuslineError.refreshFailed
+        }
+        defer {
+            if masterFD >= 0 { _ = close(masterFD) }
+            if slaveFD >= 0 { _ = close(slaveFD) }
+        }
+        _ = fcntl(masterFD, F_SETFD, FD_CLOEXEC)
+        let currentFlags = fcntl(masterFD, F_GETFL)
+        if currentFlags >= 0 {
+            _ = fcntl(masterFD, F_SETFL, currentFlags | O_NONBLOCK)
+        }
+
+        let pid = try Self.spawnIsolated(
+            executable: binary,
+            arguments: [binary.path, "--settings", settingsFile.path, "--log-file", "/dev/null"],
+            workingDirectory: cwdDir,
+            environment: Self.buildEnvironment(base: environment, binaryDirectory: binary.deletingLastPathComponent().path),
+            slaveFD: slaveFD,
+            masterFD: masterFD
+        )
+        // 父进程无需保留从端句柄，及时关闭以便子进程退出后主端收到 EOF。
+        _ = close(slaveFD)
+        slaveFD = -1
+
+        var childExited = false
+        defer {
+            if !childExited {
+                Self.terminateProcessGroup(pid: pid, graceSeconds: Self.terminationGraceSeconds)
+            }
+        }
+
+        let startTime = Date()
+        let deadline = startTime.addingTimeInterval(timeoutSeconds)
+        var capturedData: Data?
+        var capturedBucketCount = 0
+        var firstCaptureAt: Date?
+        var inspectedFiles = Set<String>()
+        var drainBuffer = [UInt8](repeating: 0, count: 8192)
+
+        while true {
+            if isCancelled() {
+                throw AntigravityStatuslineError.refreshFailed
+            }
+            // 持续排空 PTY 输出缓冲区，防止 TUI 写满管道后阻塞状态行回调。
+            while true {
+                let n = drainBuffer.withUnsafeMutableBytes { Darwin.read(masterFD, $0.baseAddress, $0.count) }
+                if n <= 0 { break }
+            }
+
+            Self.scanCapturedFrames(
+                in: framesDir,
+                inspected: &inspectedFiles,
+                bestData: &capturedData,
+                bestBucketCount: &capturedBucketCount,
+                firstCaptureAt: &firstCaptureAt
+            )
+            if capturedBucketCount >= AntigravityStatuslineStore.knownBuckets.count {
+                break
+            }
+            if let first = firstCaptureAt, Date().timeIntervalSince(first) >= Self.partialSettleSeconds {
+                break
+            }
+
+            var status: Int32 = 0
+            let waited = waitpid(pid, &status, WNOHANG)
+            if waited == pid || (waited < 0 && errno == ECHILD) {
+                childExited = true
+                // 子进程退出瞬间可能刚完成最后一帧重命名，再补扫一次。
+                Self.scanCapturedFrames(
+                    in: framesDir,
+                    inspected: &inspectedFiles,
+                    bestData: &capturedData,
+                    bestBucketCount: &capturedBucketCount,
+                    firstCaptureAt: &firstCaptureAt
+                )
+                break
+            }
+
+            if Date() >= deadline {
+                break
+            }
+            usleep(50_000)
+        }
+
+        if let data = capturedData {
+            _ = try store.receive(data, at: now(), preserveSameAccountPlan: true)
+            guard let frame = try store.load(), !frame.buckets.isEmpty else {
+                throw AntigravityStatuslineError.refreshFailed
+            }
+            return frame
+        }
+        if !childExited && Date() >= deadline {
+            throw AntigravityStatuslineError.refreshTimedOut
+        }
+        throw AntigravityStatuslineError.refreshFailed
+    }
+
+    /// 扫描临时目录中新出现的原子帧文件，优先保留桶数最完整的合法观测。
+    private static func scanCapturedFrames(
+        in framesDir: URL,
+        inspected: inout Set<String>,
+        bestData: inout Data?,
+        bestBucketCount: inout Int,
+        firstCaptureAt: inout Date?
+    ) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: framesDir.path) else { return }
+        for name in names.sorted() where name.hasSuffix(".json") && !name.hasPrefix(".") {
+            guard inspected.insert(name).inserted else { continue }
+            let fileURL = framesDir.appendingPathComponent(name)
+            guard let data = try? AntigravityStatuslineFiles.read(fileURL, limit: AntigravityStatuslineStore.maximumInputBytes),
+                  let parsed = AntigravityStatuslineStore.parse(data, at: Date()),
+                  !parsed.buckets.isEmpty else {
+                continue
+            }
+            if parsed.buckets.count >= bestBucketCount {
+                bestData = data
+                bestBucketCount = parsed.buckets.count
+                if firstCaptureAt == nil {
+                    firstCaptureAt = Date()
+                }
+            }
+        }
+    }
+
+    /// 使用 posix_spawn 创建独立进程组并绑定 PTY 从端，便于超时或收帧后整组清理。
+    private static func spawnIsolated(
+        executable: URL,
+        arguments: [String],
+        workingDirectory: URL,
+        environment: [String: String],
+        slaveFD: Int32,
+        masterFD: Int32
+    ) throws -> pid_t {
+        var actions: posix_spawn_file_actions_t? = nil
+        guard posix_spawn_file_actions_init(&actions) == 0 else {
+            throw AntigravityStatuslineError.refreshFailed
+        }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+
+        posix_spawn_file_actions_adddup2(&actions, slaveFD, STDIN_FILENO)
+        posix_spawn_file_actions_adddup2(&actions, slaveFD, STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&actions, slaveFD, STDERR_FILENO)
+        posix_spawn_file_actions_addclose(&actions, slaveFD)
+        posix_spawn_file_actions_addclose(&actions, masterFD)
+        posix_spawn_file_actions_addchdir_np(&actions, workingDirectory.path)
+
+        var attr: posix_spawnattr_t? = nil
+        guard posix_spawnattr_init(&attr) == 0 else {
+            throw AntigravityStatuslineError.refreshFailed
+        }
+        defer { posix_spawnattr_destroy(&attr) }
+
+        // 使用独立会话（含新进程组）启动，避免继承父进程控制终端引发 SIGTTIN/SIGTTOU 挂起，并支持按进程组整组回收。
+        let flags = Int16(POSIX_SPAWN_SETSID)
+        posix_spawnattr_setflags(&attr, flags)
+
+        let argv: [UnsafeMutablePointer<CChar>?] = arguments.map { strdup($0) } + [nil]
+        defer { for ptr in argv { if let p = ptr { free(p) } } }
+
+        let envPairs = environment.map { "\($0.key)=\($0.value)" }
+        let envp: [UnsafeMutablePointer<CChar>?] = envPairs.map { strdup($0) } + [nil]
+        defer { for ptr in envp { if let p = ptr { free(p) } } }
+
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, executable.path, &actions, &attr, argv, envp)
+        guard rc == 0, pid > 0 else {
+            throw AntigravityStatuslineError.refreshFailed
+        }
+        return pid
+    }
+
+    /// 先向子进程组发送 SIGTERM，超时未退出再升级为 SIGKILL 并回收僵尸进程。
+    private static func terminateProcessGroup(pid: pid_t, graceSeconds: TimeInterval) {
+        _ = kill(-pid, SIGTERM)
+        _ = kill(pid, SIGTERM)
+        let deadline = Date().addingTimeInterval(graceSeconds)
+        var status: Int32 = 0
+        while Date() < deadline {
+            let waited = waitpid(pid, &status, WNOHANG)
+            if waited == pid || (waited < 0 && errno == ECHILD) {
+                return
+            }
+            usleep(25_000)
+        }
+        _ = kill(-pid, SIGKILL)
+        _ = kill(pid, SIGKILL)
+        _ = waitpid(pid, &status, 0)
+    }
+
+    /// 为非交互 PTY 探针准备最小终端环境变量，同时保留既有登录凭据定位所需的 HOME/PATH。
+    private static func buildEnvironment(base: [String: String], binaryDirectory: String) -> [String: String] {
+        var env = base
+        env["TERM"] = "xterm-256color"
+        env["COLUMNS"] = "80"
+        env["LINES"] = "24"
+        env["NO_COLOR"] = "1"
+        let standardPath = "\(binaryDirectory):/usr/bin:/bin:/usr/sbin:/sbin"
+        if let existing = env["PATH"], !existing.isEmpty {
+            env["PATH"] = "\(binaryDirectory):\(existing)"
+        } else {
+            env["PATH"] = standardPath
+        }
+        return env
+    }
+
+    /// 按 POSIX shell 单引号安全转义路径，避免空格或单引号注入。
+    private static func shellQuoted(_ path: String) -> String {
+        return "'" + path.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+    }
+}
+
 #if swift(>=5.5)
 extension AntigravityStatuslineBucket: Sendable {}
 extension AntigravityStatuslineFrame: Sendable {}
 extension AntigravityStatuslineStore: Sendable {}
 extension AntigravityStatuslineInstallationState: Sendable {}
+extension AntigravityStatuslineCLIProber: Sendable {}
 #endif

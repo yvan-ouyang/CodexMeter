@@ -218,6 +218,58 @@ final class AntigravityStatuslineTests: XCTestCase {
         XCTAssertTrue(controller.process(UsageSnapshot(fetchedAt: Date(), rateLimits: limits, geminiModels: current)).isEmpty)
     }
 
+    /// 主动刷新仅在过期或强制刷新时触发，手动档打开不拉起；主动刷新失败保留已有有效快照并给出提示。
+    func testActiveCLIRefreshPolicyAndNonDestructiveFailure() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let local = AntigravityStatuslineStore(snapshotURL: temp.appendingPathComponent("cli/cli-statusline-v1.json"))
+        let staleTime = Date().addingTimeInterval(-600)
+        try local.receive(Self.payload(), at: staleTime)
+
+        let probeControl = ActiveRefreshControl()
+        let client = AntigravityStatuslineUsageClient(store: local) {
+            try await probeControl.run(into: local)
+        }
+        let cache = UsageSnapshotStore(appGroupIdentifier: "", fallbackDirectory: temp.appendingPathComponent("codex"))
+        let cadenceBox = StatuslineCadenceBox(cadence: .manual)
+        let vm = UsageViewModel(
+            client: StatuslineFailingCodex(),
+            store: cache,
+            reloadWidgetTimelines: {},
+            refreshCadenceProvider: { cadenceBox.cadence },
+            statuslineClient: client,
+            geminiSettingsProvider: { GeminiModelsSettings(isEnabled: true, dataSource: .cliStatusline) },
+            localCodexUsageLoader: { nil }
+        )
+
+        // 手动档打开面板只读本地文件，不拉起主动 CLI 刷新。
+        await vm.refreshCLIStatuslineOnOpen()
+        XCTAssertEqual(vm.geminiSnapshot?.groups.first?.windows.first?.remainingPercent, 72)
+        let countAfterManualOpen = await probeControl.callCount
+        XCTAssertEqual(countAfterManualOpen, 0)
+
+        // 自动档打开过期快照触发一次主动刷新并更新到最新 88%。
+        cadenceBox.cadence = .seconds30
+        await vm.refreshCLIStatuslineOnOpen()
+        XCTAssertEqual(vm.geminiSnapshot?.groups.first?.windows.first?.remainingPercent, 88)
+        XCTAssertNil(vm.geminiErrorMessage)
+        let countAfterAutoOpen = await probeControl.callCount
+        XCTAssertEqual(countAfterAutoOpen, 1)
+
+        // 新鲜快照期内再次打开不再重复拉起 CLI。
+        await vm.refreshCLIStatuslineOnOpen()
+        let countWhileFresh = await probeControl.callCount
+        XCTAssertEqual(countWhileFresh, 1)
+
+        // 显式点击刷新（forceActive）即使新鲜也会拉取；失败时保留上次 88% 快照并附带错误提示。
+        await probeControl.setShouldFail(true)
+        await vm.refreshCLIStatuslineIfSelected(mode: .forceActive)
+        let countAfterForce = await probeControl.callCount
+        XCTAssertEqual(countAfterForce, 2)
+        XCTAssertEqual(vm.geminiSnapshot?.groups.first?.windows.first?.remainingPercent, 88)
+        XCTAssertNotNil(vm.geminiErrorMessage)
+    }
+
     /// 使用互相区分的四桶合成值作为独立真值，避免混用真实账户额度。
     private static func payload() -> Data {
         Data(#"""
@@ -286,4 +338,32 @@ private actor StatuslineDeferredLegacy: GeminiModelsUsageFetching {
     }
     /// 不论有多少重叠调用、任务是否已启动，后续均可正常结束，回归失败也不挂住。
     func release() { released = true; let waiting = pending; pending = []; waiting.forEach { $0.resume() } }
+}
+
+/// 隔离测试中的全局刷新档位，用于验证自动档与手动档对主动 CLI 刷新的约束。
+@MainActor private final class StatuslineCadenceBox {
+    var cadence: UsageRefreshCadence
+    init(cadence: UsageRefreshCadence) { self.cadence = cadence }
+}
+
+/// 模拟受控主动刷新器，用于验证调用次数、写盘更新及失败不破坏旧快照语义。
+private actor ActiveRefreshControl {
+    private(set) var callCount = 0
+    private var shouldFail = false
+
+    /// 切换下一次调用是否模拟超时失败。
+    func setShouldFail(_ value: Bool) { shouldFail = value }
+
+    /// 模拟官方 CLI 返回最新 88% 观测或抛出超时错误。
+    func run(into store: AntigravityStatuslineStore) throws {
+        callCount += 1
+        if shouldFail { throw AntigravityStatuslineError.refreshTimedOut }
+        let iso = ISO8601DateFormatter()
+        let reset5h = iso.string(from: Date().addingTimeInterval(3600))
+        let resetWeekly = iso.string(from: Date().addingTimeInterval(86400 * 3))
+        let updated = Data("""
+        {"product":"antigravity","email":"a@example.invalid","quota":{"gemini-5h":{"remaining_fraction":0.88,"reset_time":"\(reset5h)"},"gemini-weekly":{"remaining_fraction":0.95,"reset_time":"\(resetWeekly)"},"3p-5h":{"remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},"3p-weekly":{"remaining_fraction":0.6,"reset_time":"\(resetWeekly)"}}}
+        """.utf8)
+        _ = try store.receive(updated, at: Date(), preserveSameAccountPlan: true)
+    }
 }

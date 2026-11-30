@@ -1,6 +1,28 @@
-// 只读消费 Agy Powertools 已整理的桌面计量与公开单价缓存；不扫描会话、不访问认证或网络。
+// 只读消费 Agy Powertools 已整理的桌面与 CLI 计量、公开单价及汇率缓存；不扫描会话、不访问认证或网络。
 import Foundation
+import CoreFoundation
 import Darwin
+
+/// 美元兑人民币折算汇率及来源说明；来源明确区分 Powertools 缓存、公开实时汇率与本地参考汇率。
+struct PowertoolsExchangeRate: Equatable {
+    enum Source: String, Codable, Equatable {
+        case powertoolsCache
+        case ecbLive
+        case referenceFallback
+    }
+
+    static let fallbackReferenceRate: Double = 7.20
+    static let validRange: ClosedRange<Double> = 1.0...20.0
+
+    let usdToCny: Double
+    let updatedAt: Date?
+    let source: Source
+
+    /// 无实时或缓存汇率时的显式参考汇率兜底，界面会标注“参考汇率”。
+    static var fallback: PowertoolsExchangeRate {
+        return PowertoolsExchangeRate(usdToCny: fallbackReferenceRate, updatedAt: nil, source: .referenceFallback)
+    }
+}
 
 /// 本机日历统计区间；保留记录表示当前第三方缓存中的范围，不是账户生命周期。
 enum PowertoolsUsagePeriod: String, CaseIterable, Identifiable {
@@ -69,12 +91,15 @@ struct PowertoolsUsagePeriodSummary: Equatable {
     let days: [PowertoolsUsageDay]
 }
 
-/// 源读取结果只携带模型/日汇总及覆盖诊断；请求ID与所有非计量字段不会跨越读取边界。
+/// 源读取结果只携带模型/日汇总、汇率及覆盖诊断；请求ID与所有非计量字段不会跨越读取边界。
 struct PowertoolsUsageSnapshot: Equatable {
     let sourceModifiedAt: Date
     let readAt: Date
     let pricingCheckedAt: Date?
     let pricingIssue: String?
+    let exchangeRate: PowertoolsExchangeRate?
+    let includesCLISource: Bool
+    let additionalSourceIssue: String?
     let observedStart: Date?
     let observedEnd: Date?
     let sourceRecordCount: Int
@@ -141,27 +166,74 @@ enum PowertoolsUsageReadError: LocalizedError {
 struct PowertoolsUsageReader {
     static let maximumUsageBytes = 16 * 1024 * 1024
     static let maximumPriceBytes = 2 * 1024 * 1024
-    static let maximumRecords = 25_000
-    // 单请求远超实际上下文的安全上限；即使 25,000 条三桶均达上限，总和也小于 Int64.max。
+    static let maximumFXBytes = 64 * 1024
+    static let maximumRecordsPerSource = 25_000
+    static let maximumTotalRecords = 50_000
+    // 单请求远超实际上下文的安全上限；即使合并 50,000 条三桶均达上限，总和仍远小于 Int64.max。
     static let maximumTokensPerBucket: Int64 = 1_000_000_000_000
     let directoryURL: URL
+    let additionalUsageDirectoryURLs: [URL]
 
-    /// 仅注入测试目录；正常路径固定为桌面 Powertools 缓存，不使用环境变量或插件默认的 CLI 合并范围。
-    init(directoryURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity/plugin_data/agy-powertools")) {
-        self.directoryURL = directoryURL
+    /// 应用运行期默认构造：合并桌面端与官方 CLI 两个固定 Powertools 缓存目录。
+    init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.directoryURL = homeDirectory.appendingPathComponent(".gemini/antigravity/plugin_data/agy-powertools")
+        self.additionalUsageDirectoryURLs = [
+            homeDirectory.appendingPathComponent(".gemini/antigravity-cli/plugin_data/agy-powertools")
+        ]
     }
 
-    /// 同一次读取汇总两份缓存；价格独立失败时仍保留真实 Token 与记录覆盖。
+    /// 供测试或显式目录注入使用；默认不隐式访问用户真实 CLI 缓存目录。
+    init(directoryURL: URL, additionalUsageDirectoryURLs: [URL] = []) {
+        self.directoryURL = directoryURL
+        self.additionalUsageDirectoryURLs = additionalUsageDirectoryURLs
+    }
+
+    /// 同一次读取汇总桌面与可选 CLI 缓存、单价及汇率；单价或 CLI 附加源独立失败时保留主用量统计。
     func load(now: Date = Date(), calendar: Calendar = .current) throws -> PowertoolsUsageSnapshot {
-        let usage = try readFile(name: "usage-history-cache.json", limit: Self.maximumUsageBytes)
-        guard let raw = try? JSONDecoder().decode([RawEvent].self, from: usage.data) else {
-            throw PowertoolsUsageReadError.invalidFormat
+        var combinedRaw: [RawEvent] = []
+        var latestModifiedAt: Date?
+        var foundAnyUsageSource = false
+        var primaryMissing = false
+        var includesCLISource = false
+        var additionalSourceIssue: String?
+
+        do {
+            let primary = try readUsageFile(in: directoryURL)
+            combinedRaw.append(contentsOf: primary.events)
+            latestModifiedAt = primary.modifiedAt
+            foundAnyUsageSource = true
+        } catch PowertoolsUsageReadError.missing {
+            primaryMissing = true
         }
-        guard raw.count <= Self.maximumRecords else { throw PowertoolsUsageReadError.tooLarge }
+
+        for extraDirectory in additionalUsageDirectoryURLs {
+            do {
+                let extra = try readUsageFile(in: extraDirectory)
+                if !extra.events.isEmpty { includesCLISource = true }
+                combinedRaw.append(contentsOf: extra.events)
+                latestModifiedAt = latestModifiedAt.map { max($0, extra.modifiedAt) } ?? extra.modifiedAt
+                foundAnyUsageSource = true
+            } catch PowertoolsUsageReadError.missing {
+                continue
+            } catch {
+                if primaryMissing {
+                    throw error
+                }
+                additionalSourceIssue = "CLI 用量缓存暂不可读，当前仅统计桌面记录。"
+            }
+        }
+
+        guard foundAnyUsageSource, let sourceModifiedAt = latestModifiedAt else {
+            throw PowertoolsUsageReadError.missing
+        }
+        guard combinedRaw.count <= Self.maximumTotalRecords else {
+            throw PowertoolsUsageReadError.tooLarge
+        }
+
         let pricing: PricingCatalog
         var pricingIssue: String?
         do {
-            let file = try readFile(name: "pricing.json", limit: Self.maximumPriceBytes)
+            let file = try readFile(name: "pricing.json", in: directoryURL, limit: Self.maximumPriceBytes)
             pricing = try PricingCatalog(data: file.data)
             if pricing.rates.isEmpty { pricingIssue = "未获得有效模型价格。" }
             else if pricing.invalidCount > 0 { pricingIssue = "部分模型价格缺失或冲突。" }
@@ -170,10 +242,12 @@ struct PowertoolsUsageReader {
             pricingIssue = "未获得有效模型价格。"
         }
 
+        let exchangeRate = loadCachedExchangeRate()
+
         var facts: [String: MeteredEvent] = [:], conflicts = Set<String>(), incompleteIDs = Set<String>()
         var duplicateCount = 0, rejectedCount = 0
         let latest = now.timeIntervalSince1970 * 1000
-        for record in raw {
+        for record in combinedRaw {
             guard let identity = record.id, !identity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   identity.utf8.count <= 1024,
                   !identity.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
@@ -210,10 +284,44 @@ struct PowertoolsUsageReader {
             oldest = oldest.map { min($0, date) } ?? date
             newest = newest.map { max($0, date) } ?? date
         }
-        return PowertoolsUsageSnapshot(sourceModifiedAt: usage.modifiedAt, readAt: now, pricingCheckedAt: pricing.checkedAt,
-            pricingIssue: pricingIssue, observedStart: oldest, observedEnd: newest, sourceRecordCount: raw.count,
-            duplicateRecordCount: duplicateCount, rejectedRecordCount: rejectedCount, conflictingIDCount: conflicts.count,
-            calendar: calendar, dailyModels: daily)
+        return PowertoolsUsageSnapshot(sourceModifiedAt: sourceModifiedAt, readAt: now, pricingCheckedAt: pricing.checkedAt,
+            pricingIssue: pricingIssue, exchangeRate: exchangeRate, includesCLISource: includesCLISource,
+            additionalSourceIssue: additionalSourceIssue, observedStart: oldest, observedEnd: newest,
+            sourceRecordCount: combinedRaw.count, duplicateRecordCount: duplicateCount, rejectedRecordCount: rejectedCount,
+            conflictingIDCount: conflicts.count, calendar: calendar, dailyModels: daily)
+    }
+
+    /// 读取单个目录下的 usage-history-cache.json 并做条数上限校验。
+    private func readUsageFile(in directory: URL) throws -> (events: [RawEvent], modifiedAt: Date) {
+        let usage = try readFile(name: "usage-history-cache.json", in: directory, limit: Self.maximumUsageBytes)
+        guard let raw = try? JSONDecoder().decode([RawEvent].self, from: usage.data) else {
+            throw PowertoolsUsageReadError.invalidFormat
+        }
+        guard raw.count <= Self.maximumRecordsPerSource else { throw PowertoolsUsageReadError.tooLarge }
+        return (raw, usage.modifiedAt)
+    }
+
+    /// 读取可选的 Powertools `fx-rate.json`；缺失或格式异常时静默返回 nil，不影响 USD 估算。
+    private func loadCachedExchangeRate() -> PowertoolsExchangeRate? {
+        guard let file = try? readFile(name: "fx-rate.json", in: directoryURL, limit: Self.maximumFXBytes),
+              let object = try? JSONSerialization.jsonObject(with: file.data) as? [String: Any],
+              let number = object["usdToCny"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite,
+              PowertoolsExchangeRate.validRange.contains(number.doubleValue) else {
+            return nil
+        }
+        var updatedAt: Date?
+        if let text = object["updatedAt"] as? String, text.utf8.count <= 128 {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            updatedAt = formatter.date(from: text)
+            if updatedAt == nil {
+                formatter.formatOptions = [.withInternetDateTime]
+                updatedAt = formatter.date(from: text)
+            }
+        }
+        return PowertoolsExchangeRate(usdToCny: number.doubleValue, updatedAt: updatedAt, source: .powertoolsCache)
     }
 
     /// 仅标准化公开计量中可识别的厂商模型标识和明确档位；未知路由不套默认模型价格。
@@ -230,10 +338,12 @@ struct PowertoolsUsageReader {
         return value
     }
 
-    /// 打开 app 拥有的普通目录和普通文件，文件上限在读前及读中均检查。
-    private func readFile(name: String, limit: Int) throws -> (data: Data, modifiedAt: Date) {
-        guard name == "usage-history-cache.json" || name == "pricing.json" else { throw PowertoolsUsageReadError.inaccessible }
-        let directory = directoryURL.standardizedFileURL
+    /// 打开指定普通目录和白名单普通文件，文件上限在读前及读中均检查；绝不跟随任何层级的符号链接。
+    private func readFile(name: String, in baseDirectory: URL, limit: Int) throws -> (data: Data, modifiedAt: Date) {
+        guard name == "usage-history-cache.json" || name == "pricing.json" || name == "fx-rate.json" else {
+            throw PowertoolsUsageReadError.inaccessible
+        }
+        let directory = baseDirectory.standardizedFileURL
         guard directory.isFileURL, directory.path.hasPrefix("/") else { throw PowertoolsUsageReadError.inaccessible }
         var components = Array(directory.pathComponents.dropFirst())
         // macOS 固定的系统目录别名可直接使用规范位置；任何应用私有祖先都不得跟随链接。
@@ -399,6 +509,8 @@ private struct PricingCatalog {
 }
 
 #if swift(>=5.5)
+extension PowertoolsExchangeRate.Source: Sendable {}
+extension PowertoolsExchangeRate: Sendable {}
 extension PowertoolsUsagePeriod: Sendable {}
 extension PowertoolsUsageTotals: Sendable {}
 extension PowertoolsUsageModel: Sendable {}

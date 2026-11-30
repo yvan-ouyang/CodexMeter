@@ -189,14 +189,14 @@ struct MenuBarView: View {
                 Button(action: refreshFromFooter) {
                     Label(
                         viewModel.isRefreshing && hasLocalAntigravitySources
-                            ? antigravityText("检查本机", "Check local")
+                            ? antigravityText("刷新 Antigravity", "Refresh Antigravity")
                             : AppLocalization.string("刷新"),
                         systemImage: "arrow.clockwise"
                     )
                 }
                 .disabled(viewModel.isRefreshing && !hasLocalAntigravitySources)
                 .help(viewModel.isRefreshing && hasLocalAntigravitySources
-                    ? antigravityText("Codex 正在刷新；仍可独立检查本机 Antigravity 数据。", "Codex is refreshing; enabled local Antigravity sources can still be checked.")
+                    ? antigravityText("Codex 正在刷新；仍可独立刷新 Antigravity 额度与统计。", "Codex is refreshing; Antigravity quota and usage can still refresh independently.")
                     : AppLocalization.string("刷新"))
 
                 Button {
@@ -385,17 +385,17 @@ struct MenuBarView: View {
         geminiSettings.usesCLIStatusline || (geminiSettings.isEnabled && powertoolsStore.isEnabled)
     }
 
-    /// 保留原有全局手动刷新；Powertools 与 CLI 本地检查独立于 Codex 网络在途结果。
+    /// 保留原有全局手动刷新；Powertools 与官方 CLI 主动额度刷新独立于 Codex 网络在途结果。
     private func refreshFromFooter() {
         if geminiSettings.isEnabled, powertoolsStore.isEnabled {
             Task { await powertoolsStore.refresh() }
         }
         if viewModel.isRefreshing {
             if geminiSettings.usesCLIStatusline {
-                Task { await viewModel.refreshCLIStatuslineIfSelected() }
+                Task { await viewModel.refreshCLIStatuslineIfSelected(mode: .forceActive) }
             }
         } else {
-            // 全局刷新已包含 CLI 读取，不重复触发；Codex 在途时走上面的仅本地入口。
+            // 全局刷新已包含 CLI 主动刷新，不重复触发；Codex 在途时走上面的独立入口。
             Task { await viewModel.refresh() }
         }
     }

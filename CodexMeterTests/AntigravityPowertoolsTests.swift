@@ -131,8 +131,39 @@ final class AntigravityPowertoolsTests: XCTestCase {
         XCTAssertFalse(store.isRefreshing)
     }
 
+    /// 汇率优先级应为 Powertools 缓存 > 公开实时汇率 > 参考汇率兜底，且不阻塞主统计读取。
+    func testExchangeRatePrecedenceAndLiveFetcher() async throws {
+        let suite = "PowertoolsFX.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: GeminiModelsPreferenceKeys.isEnabled)
+        defaults.set(true, forKey: AntigravityPowertoolsStore.enabledPreferenceKey)
+        defaults.set(UsageRefreshCadence.manual.rawValue, forKey: AppBehaviorPreferenceKeys.refreshCadence)
+
+        let noCacheSnapshot = try fixture()
+        let store = AntigravityPowertoolsStore(
+            defaults: defaults,
+            loader: { noCacheSnapshot },
+            fxRateFetcher: { PowertoolsExchangeRate(usdToCny: 7.18, updatedAt: Date(), source: .ecbLive) }
+        )
+        XCTAssertEqual(store.effectiveExchangeRate.source, .referenceFallback)
+        await store.refresh()
+        for _ in 0..<100 {
+            if store.liveExchangeRate != nil { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(store.effectiveExchangeRate.source, .ecbLive)
+        XCTAssertEqual(store.effectiveExchangeRate.usdToCny, 7.18, accuracy: 0.0001)
+
+        let cachedSnapshot = try fixture(fxRate: 7.12)
+        let cachedStore = AntigravityPowertoolsStore(defaults: defaults, loader: { cachedSnapshot })
+        await cachedStore.refresh()
+        XCTAssertEqual(cachedStore.effectiveExchangeRate.source, .powertoolsCache)
+        XCTAssertEqual(cachedStore.effectiveExchangeRate.usdToCny, 7.12, accuracy: 0.0001)
+    }
+
     /// 创建同一个可独立核对的真实临时计量缓存；不碰用户的缓存或配置。
-    private func fixture() throws -> PowertoolsUsageSnapshot {
+    private func fixture(fxRate: Double? = nil) throws -> PowertoolsUsageSnapshot {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("PowertoolsTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -140,6 +171,10 @@ final class AntigravityPowertoolsTests: XCTestCase {
                                   "model": "Gemini 4 Neon", "inputTokens": 10, "cacheReadTokens": 20, "outputTokens": 30]
         let data = try JSONSerialization.data(withJSONObject: [row])
         try data.write(to: dir.appendingPathComponent("usage-history-cache.json"))
+        if let fxRate {
+            let fx = try JSONSerialization.data(withJSONObject: ["usdToCny": fxRate, "updatedAt": "2026-11-30T03:00:00Z"])
+            try fx.write(to: dir.appendingPathComponent("fx-rate.json"))
+        }
         return try PowertoolsUsageReader(directoryURL: dir).load()
     }
 }

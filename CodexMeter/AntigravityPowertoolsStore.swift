@@ -1,5 +1,6 @@
 // Antigravity 本机统计独立应用状态；不写 Codex 共享快照、不触发通知、Widget 或供应商请求。
 import Combine
+import CoreFoundation
 import Foundation
 import CodexMeterShared
 
@@ -12,14 +13,18 @@ enum AntigravityLocalRefresh {
     }
 }
 
-/// 应用级只读 Powertools 发布源，下拉和设置共用同一结果；加载器可注入，测试不读真实插件文件。
+/// 应用级只读 Powertools 发布源，下拉和设置共用同一结果；加载器与汇率拉取均可注入，测试不读真实插件文件或联网。
 @MainActor
 final class AntigravityPowertoolsStore: ObservableObject {
-    static let shared = AntigravityPowertoolsStore()
+    static let shared = AntigravityPowertoolsStore(fxRateFetcher: AntigravityPowertoolsStore.fetchPublicExchangeRate)
     static let enabledPreferenceKey = "antigravity.powertoolsUsageEnabled"
+    private static let cachedFXRateKey = "antigravity.powertoolsCachedFXRate.v1"
+    private static let cachedFXUpdatedAtKey = "antigravity.powertoolsCachedFXUpdatedAt.v1"
+    private static let fxRefreshInterval: TimeInterval = 12 * 3600
 
     @Published private(set) var isEnabled: Bool
     @Published private(set) var snapshot: PowertoolsUsageSnapshot?
+    @Published private(set) var liveExchangeRate: PowertoolsExchangeRate?
     @Published private(set) var errorMessage: String?
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var isRefreshing = false
@@ -27,7 +32,10 @@ final class AntigravityPowertoolsStore: ObservableObject {
     private let defaults: UserDefaults
     private let loader: @Sendable () async throws -> PowertoolsUsageSnapshot
     private let sleep: @Sendable (UInt64) async throws -> Void
+    private let fxRateFetcher: (@Sendable () async -> PowertoolsExchangeRate?)?
     private var inFlight: Task<Void, Never>?
+    private var fxTask: Task<Void, Never>?
+    private var fxLastAttemptAt: Date?
     private var loop: Task<Void, Never>?
     private var generation = 0
     private var active = false
@@ -35,22 +43,35 @@ final class AntigravityPowertoolsStore: ObservableObject {
     // 这些通知只在主执行器注册；析构时可使用线程安全的注销接口。
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
-    /// 默认关闭；只在用户选择统计源且 Antigravity 总开关启用时访问两个既定文件。
+    /// 返回当前生效的美元兑人民币汇率：优先 Powertools 本地缓存，其次应用内公开实时汇率，最后参考汇率兜底。
+    var effectiveExchangeRate: PowertoolsExchangeRate {
+        snapshot?.exchangeRate ?? liveExchangeRate ?? .fallback
+    }
+
+    /// 默认关闭；只在用户选择统计源且 Antigravity 总开关启用时访问既定缓存文件。
     init(defaults: UserDefaults = MenuBarDisplaySettings.sharedDefaults,
          loader: @escaping @Sendable () async throws -> PowertoolsUsageSnapshot = {
              try await Task.detached(priority: .utility) { try PowertoolsUsageReader().load() }.value
          },
          sleep: @escaping @Sendable (UInt64) async throws -> Void = { interval in
              try await Task.sleep(nanoseconds: interval)
-         }) {
+         },
+         fxRateFetcher: (@Sendable () async -> PowertoolsExchangeRate?)? = nil) {
         self.defaults = defaults
         self.loader = loader
         self.sleep = sleep
+        self.fxRateFetcher = fxRateFetcher
         self.isEnabled = defaults.object(forKey: Self.enabledPreferenceKey) as? Bool ?? false
+        let cachedRate = defaults.double(forKey: Self.cachedFXRateKey)
+        if cachedRate.isFinite, PowertoolsExchangeRate.validRange.contains(cachedRate) {
+            let timestamp = defaults.double(forKey: Self.cachedFXUpdatedAtKey)
+            let updatedAt = timestamp > 0 ? Date(timeIntervalSince1970: timestamp) : nil
+            self.liveExchangeRate = PowertoolsExchangeRate(usdToCny: cachedRate, updatedAt: updatedAt, source: .ecbLive)
+        }
     }
 
     deinit {
-        inFlight?.cancel(); loop?.cancel()
+        inFlight?.cancel(); fxTask?.cancel(); loop?.cancel()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
 
@@ -90,6 +111,7 @@ final class AntigravityPowertoolsStore: ObservableObject {
             loop?.cancel(); loop = nil
             generation += 1
             inFlight?.cancel(); inFlight = nil
+            fxTask?.cancel(); fxTask = nil
             snapshot = nil; errorMessage = nil; lastCheckedAt = nil; isRefreshing = false
             return
         }
@@ -136,6 +158,7 @@ final class AntigravityPowertoolsStore: ObservableObject {
             switch result {
             case .success(let value):
                 self.snapshot = value; self.errorMessage = nil
+                self.refreshExchangeRateIfNeeded(snapshot: value)
             case .failure(let error):
                 self.snapshot = nil
                 self.errorMessage = (error as? PowertoolsUsageReadError)?.errorDescription ?? "Powertools 统计格式无效，等待有效记录。"
@@ -144,5 +167,50 @@ final class AntigravityPowertoolsStore: ObservableObject {
         }
         inFlight = task
         await task.value
+    }
+
+    /// 仅在 Powertools 本地未缓存汇率且超过 12 小时未更新时，后台请求公开无认证 ECB 汇率；失败静默回退参考汇率。
+    private func refreshExchangeRateIfNeeded(snapshot: PowertoolsUsageSnapshot) {
+        guard snapshot.exchangeRate == nil, let fetcher = fxRateFetcher, fxTask == nil else { return }
+        let now = Date()
+        if let updated = liveExchangeRate?.updatedAt, now.timeIntervalSince(updated) < Self.fxRefreshInterval { return }
+        if let attempted = fxLastAttemptAt, now.timeIntervalSince(attempted) < 600 { return }
+        fxLastAttemptAt = now
+        let requested = generation
+        fxTask = Task { [weak self] in
+            let fetched = await fetcher()
+            guard let self, !Task.isCancelled, self.canRead, self.generation == requested else { return }
+            self.fxTask = nil
+            if let fetched, PowertoolsExchangeRate.validRange.contains(fetched.usdToCny) {
+                self.liveExchangeRate = fetched
+                self.defaults.set(fetched.usdToCny, forKey: Self.cachedFXRateKey)
+                self.defaults.set((fetched.updatedAt ?? Date()).timeIntervalSince1970, forKey: Self.cachedFXUpdatedAtKey)
+            }
+        }
+    }
+
+    /// 请求与 Powertools 相同的公开无认证汇率接口（Frankfurter / ECB），超时 6 秒且不携带凭据。
+    nonisolated private static func fetchPublicExchangeRate() async -> PowertoolsExchangeRate? {
+        guard let url = URL(string: "https://api.frankfurter.app/latest?from=USD&to=CNY") else { return nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 6
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        do {
+            let (data, response) = try await session.data(from: url)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rates = object["rates"] as? [String: Any],
+                  let cny = rates["CNY"] as? NSNumber,
+                  CFGetTypeID(cny) != CFBooleanGetTypeID(),
+                  cny.doubleValue.isFinite,
+                  PowertoolsExchangeRate.validRange.contains(cny.doubleValue) else {
+                return nil
+            }
+            return PowertoolsExchangeRate(usdToCny: cny.doubleValue, updatedAt: Date(), source: .ecbLive)
+        } catch {
+            return nil
+        }
     }
 }

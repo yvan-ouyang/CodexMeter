@@ -264,5 +264,77 @@ run("AG-04 安装幂等、冲突保全、修复和降级防护") {
     try expect(refused && (try Data(contentsOf: file)) == original, "不得删除他人配置")
 }
 
+run("AG-05 主动 CLI 探针路径解析、同账号保留套餐、原子抓帧与超时保护") {
+    // 1. GUI 进程 PATH 为空时仍能探测 ~/.local/bin/agy
+    let fakeHome = root.appendingPathComponent("probe-home", isDirectory: true)
+    let fakeBin = fakeHome.appendingPathComponent(".local/bin/agy")
+    try FileManager.default.createDirectory(at: fakeBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeBin)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBin.path)
+    let resolved = AntigravityStatuslineCLIProber(homeDirectory: fakeHome, environment: [:]).resolveExecutable()
+    try expect(resolved?.standardizedFileURL.path == fakeBin.standardizedFileURL.path, "空 PATH 下应命中 ~/.local/bin/agy")
+
+    // 2. 同账号主动刷新缺 plan_tier 时保留原套餐；跨账号绝不继承
+    let planStore = makeStore("probe-plan")
+    _ = try planStore.receive(frame(quota, email: a, plan: "Google AI Ultra"), at: t)
+    _ = try planStore.receive(frame(quota, email: a, plan: nil), at: t.addingTimeInterval(60), preserveSameAccountPlan: true)
+    try expect(try planStore.load()?.planName == "Google AI Ultra", "同账号主动刷新应保留已有套餐名")
+    _ = try planStore.receive(frame(quota, email: b, plan: nil), at: t.addingTimeInterval(120), preserveSameAccountPlan: true)
+    try expect(try planStore.load()?.planName == nil, "切换账号时不得沿用旧账号套餐名")
+
+    // 3. 使用模拟 CLI 脚本验证 --settings 回调、四桶抓帧与进程组及时终止
+    let probeStore = makeStore("probe-live")
+    _ = try probeStore.receive(frame(quota, email: a, plan: "Google AI Ultra"), at: t)
+    let fakeCLI = root.appendingPathComponent("fake-agy.sh")
+    let updatedPayload = String(data: try frame([
+        "gemini-5h": ["remaining_fraction": 0.88, "reset_time": "2026-11-26T12:00:00Z"],
+        "gemini-weekly": ["remaining_fraction": 0.91, "reset_time": "2026-11-30T09:00:00Z"],
+        "3p-5h": ["remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"],
+        "3p-weekly": ["remaining_fraction": 0.75, "reset_time": "2026-12-02T09:00:00Z"]
+    ], email: a, plan: nil), encoding: .utf8)!
+    let emptyPayload = String(data: try frame([:], email: a, plan: nil), encoding: .utf8)!
+    let cliScript = """
+    #!/bin/sh
+    SETTINGS=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--settings" ]; then SETTINGS="$2"; shift 2; else shift; fi
+    done
+    CMD=$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["statusLine"]["command"])' "$SETTINGS")
+    printf '%s' '\(emptyPayload)' | /bin/sh -c "$CMD"
+    printf '%s' '\(updatedPayload)' | /bin/sh -c "$CMD"
+    /bin/sleep 30
+    """
+    try Data(cliScript.utf8).write(to: fakeCLI)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
+    let probeStart = Date()
+    let prober = AntigravityStatuslineCLIProber(executableURL: fakeCLI, timeoutSeconds: 5.0)
+    let fresh = try prober.probe(store: probeStore, now: { t.addingTimeInterval(360) })
+    let elapsed = Date().timeIntervalSince(probeStart)
+    try expect(elapsed < 4.0, "收到四桶后应立即终止进程组，不能傻等 30 秒")
+    try expect(fresh.buckets.count == 4 && bucket("gemini-5h", from: fresh)?.remainingFraction == 0.88, "主动刷新必须写入最新四桶")
+    try expect(fresh.planName == "Google AI Ultra" && fresh.capturedAt == t.addingTimeInterval(360), "保留同账号套餐并更新真实采集时刻")
+
+    // 4. 超时与缺失可执行文件不得破坏既有有效快照
+    let hangCLI = root.appendingPathComponent("hang-agy.sh")
+    try Data("#!/bin/sh\n/bin/sleep 30\n".utf8).write(to: hangCLI)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hangCLI.path)
+    var timedOut = false
+    do {
+        _ = try AntigravityStatuslineCLIProber(executableURL: hangCLI, timeoutSeconds: 0.5).probe(store: probeStore)
+    } catch AntigravityStatuslineError.refreshTimedOut {
+        timedOut = true
+    }
+    try expect(timedOut, "无帧超时应返回明确 refreshTimedOut 错误")
+    try expect(bucket("gemini-5h", from: try probeStore.load())?.remainingFraction == 0.88, "超时失败不得覆盖已有有效快照")
+
+    var notInstalled = false
+    do {
+        _ = try AntigravityStatuslineCLIProber(executableURL: root.appendingPathComponent("nonexistent-agy")).probe(store: probeStore)
+    } catch AntigravityStatuslineError.cliNotInstalled {
+        notInstalled = true
+    }
+    try expect(notInstalled, "缺少 agy 时应返回 cliNotInstalled")
+}
+
 print("Statusline core: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

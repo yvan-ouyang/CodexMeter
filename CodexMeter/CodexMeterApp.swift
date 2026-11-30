@@ -699,7 +699,7 @@ final class StatusBarController: NSObject {
             activatePopoverWindow()
             Task { await viewModel.refreshLocalCodexUsage() }
             Task { await viewModel.refreshResetCreditsIfNeeded() }
-            Task { await viewModel.refreshCLIStatuslineIfSelected() }
+            Task { await viewModel.refreshCLIStatuslineOnOpen() }
             Task { await AntigravityPowertoolsStore.shared.refresh() }
         }
     }

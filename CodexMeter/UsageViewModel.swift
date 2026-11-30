@@ -596,6 +596,7 @@ final class UsageViewModel: ObservableObject {
     private let logger = Logger(subsystem: "com.jinsihou.CodexMeter", category: "Usage")
     private var refreshTask: Task<Void, Never>?
     private var geminiRefreshTask: Task<GeminiModelsSnapshot, Error>?
+    private var geminiRefreshTaskIsActive = false
     private var geminiRefreshGeneration = 0
     private var lastGeminiDataSource: GeminiModelsDataSource
     private var lastGeminiEnabled: Bool
@@ -629,7 +630,7 @@ final class UsageViewModel: ObservableObject {
             PopoverDisplaySettings(defaults: MenuBarDisplaySettings.sharedDefaults).showsResetCredits
         },
         geminiClient: any GeminiModelsUsageFetching = AntigravityGeminiModelsClient(),
-        statuslineClient: any GeminiModelsUsageFetching = AntigravityStatuslineUsageClient(),
+        statuslineClient: any GeminiModelsUsageFetching = AntigravityStatuslineUsageClient.live(),
         geminiSettingsProvider: @escaping @MainActor @Sendable () -> GeminiModelsSettings = {
             GeminiModelsSettings(defaults: MenuBarDisplaySettings.sharedDefaults)
         },
@@ -769,8 +770,11 @@ final class UsageViewModel: ObservableObject {
         observeAppBehaviorSettings()
         observePopoverDisplaySettings()
         observeGeminiSettings()
-        cliRefreshObserver = NotificationCenter.default.addObserver(forName: .antigravityCLIStatuslineRefreshRequested, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in await self?.refreshCLIStatuslineIfSelected() }
+        cliRefreshObserver = NotificationCenter.default.addObserver(forName: .antigravityCLIStatuslineRefreshRequested, object: nil, queue: .main) { [weak self] notification in
+            let forceActive = notification.userInfo?["forceActive"] as? Bool ?? false
+            Task { @MainActor in
+                await self?.refreshCLIStatuslineIfSelected(mode: forceActive ? .forceActive : .localOnly)
+            }
         }
         let initialGeminiSettings = geminiSettingsProvider()
         if !initialGeminiSettings.isEnabled {
@@ -834,10 +838,12 @@ final class UsageViewModel: ObservableObject {
         await refresh(forceRefreshResetCredits: true, readsCLI: false)
     }
 
-    /// CLI 模式先独立读取本地快照；Codex 网络成功或失败均不得替换它或把它写入共享缓存。
+    /// CLI 模式并行发起官方 CLI 主动刷新，与 Codex 网络互相独立；Codex 成功或失败均不得替换它或把它写入共享缓存。
     private func refresh(forceRefreshResetCredits: Bool, readsCLI: Bool = true) async {
         synchronizeGeminiSource()
-        if readsCLI { await refreshCLIStatuslineIfSelected() }
+        let cliTask: Task<Void, Never>? = readsCLI && geminiSettingsProvider().usesCLIStatusline
+            ? Task { [weak self] in await self?.refreshCLIStatuslineIfSelected(mode: .forceActive) }
+            : nil
         logger.info("Refresh started")
         isRefreshing = true
         defer { isRefreshing = false }
@@ -876,6 +882,7 @@ final class UsageViewModel: ObservableObject {
                 reloadWidgetTimelines()
             }
         }
+        await cliTask?.value
     }
 
     /// 共享缓存只承载已有旧来源；防御未知或误传的 CLI 数据进入旧 Widget 兼容契约。
@@ -903,6 +910,7 @@ final class UsageViewModel: ObservableObject {
         geminiRefreshGeneration += 1
         geminiRefreshTask?.cancel()
         geminiRefreshTask = nil
+        geminiRefreshTaskIsActive = false
         cliRawSnapshot = nil
         cliLastCheckedAt = nil
         isRefreshingCLIStatusline = false
@@ -927,7 +935,7 @@ final class UsageViewModel: ObservableObject {
 
     /// 同一份展示状态供设置预览消费；纯时钟投影仍携带原检查时间，不产生新观测。
     private func publishCLIViewState() {
-        var info: [AnyHashable: Any] = [:]
+        var info: [AnyHashable: Any] = ["isRefreshing": isRefreshingCLIStatusline]
         if let error = geminiErrorMessage { info["error"] = error }
         if let checkedAt = cliLastCheckedAt { info["checkedAt"] = checkedAt }
         NotificationCenter.default.post(name: .antigravityCLIStatuslineDidChange, object: geminiSnapshot, userInfo: info)
@@ -960,10 +968,116 @@ final class UsageViewModel: ObservableObject {
         scheduleCLIProjection()
     }
 
+    /// 打开下拉面板时：自动档在快照缺失或已满五分钟过期时触发官方 CLI 主动刷新，手动档仅读本地快照。
+    func refreshCLIStatuslineOnOpen() async {
+        let mode: AntigravityCLIRefreshMode = AntigravityLocalRefresh.interval(for: refreshCadenceProvider()) == nil
+            ? .localOnly
+            : .ifStale
+        await refreshCLIStatuslineIfSelected(mode: mode)
+    }
+
     /// 打开面板、手动刷新或独立本地定时器调用；旧路径不会通过此入口触发。
-    func refreshCLIStatuslineIfSelected() async {
+    func refreshCLIStatuslineIfSelected(mode: AntigravityCLIRefreshMode = .localOnly) async {
         guard geminiSettingsProvider().usesCLIStatusline else { return }
-        _ = await refreshGeminiSnapshotIfEnabled()
+        guard let cliClient = statuslineClient as? any AntigravityCLIStatuslineFetching else {
+            _ = await refreshGeminiSnapshotIfEnabled()
+            return
+        }
+        await refreshCLIStatusline(client: cliClient, mode: mode)
+    }
+
+    /// 两阶段刷新 CLI 额度：先毫秒级读取并呈现已有本地快照，再按模式决定是否拉起受控官方 `agy` 更新实时数据。
+    /// 并发同级请求单飞合并；主动刷新失败时保留本地最后一份有效观测，并附带非破坏性提示。
+    private func refreshCLIStatusline(client: any AntigravityCLIStatuslineFetching, mode: AntigravityCLIRefreshMode) async {
+        synchronizeGeminiSource()
+        let requested = geminiSettingsProvider()
+        guard requested.isEnabled else { disableGeminiModels(); return }
+        guard requested.usesCLIStatusline else { return }
+
+        if let existingTask = geminiRefreshTask {
+            if mode != .forceActive || geminiRefreshTaskIsActive {
+                _ = try? await existingTask.value
+                return
+            }
+            _ = try? await existingTask.value
+            let afterWait = geminiSettingsProvider()
+            guard afterWait.isEnabled, afterWait.usesCLIStatusline else { return }
+            if let existingActive = geminiRefreshTask, geminiRefreshTaskIsActive {
+                _ = try? await existingActive.value
+                return
+            }
+        }
+
+        var fallbackSnapshot: GeminiModelsSnapshot?
+        var localErrorMessage: String?
+        do {
+            let loaded = try client.loadLocalSnapshot()
+            guard requested.accepts(loaded.source) else { throw AntigravityStatuslineError.invalidSnapshot }
+            fallbackSnapshot = loaded
+        } catch {
+            localErrorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+
+        let needsActiveRefresh: Bool
+        if !client.supportsActiveRefresh || mode == .localOnly {
+            needsActiveRefresh = false
+        } else if mode == .forceActive {
+            needsActiveRefresh = true
+        } else {
+            needsActiveRefresh = fallbackSnapshot.map { AntigravityStatuslinePresentation.isStale($0) } ?? true
+        }
+
+        if !needsActiveRefresh {
+            publishCLI(fallbackSnapshot, error: localErrorMessage)
+            return
+        }
+
+        // 先展示本地缓存再进入后台主动刷新，避免弹窗打开或手动刷新时界面空白闪烁。
+        if let fallbackSnapshot {
+            cliRawSnapshot = fallbackSnapshot
+            geminiSnapshot = AntigravityStatuslinePresentation.project(fallbackSnapshot)
+            scheduleCLIProjection()
+        }
+
+        geminiRefreshGeneration += 1
+        let generation = geminiRefreshGeneration
+        geminiRefreshTaskIsActive = true
+        isRefreshingCLIStatusline = true
+        publishCLIViewState()
+
+        let task = Task<GeminiModelsSnapshot, Error> {
+            try Task.checkCancellation()
+            return try await client.refreshActiveSnapshot()
+        }
+        geminiRefreshTask = task
+        defer {
+            if generation == geminiRefreshGeneration {
+                geminiRefreshTask = nil
+                geminiRefreshTaskIsActive = false
+                isRefreshingCLIStatusline = false
+            }
+        }
+        do {
+            let fetched = try await task.value
+            let current = geminiSettingsProvider()
+            guard generation == geminiRefreshGeneration, current.dataSource == requested.dataSource else { return }
+            guard current.isEnabled else { disableGeminiModels(); return }
+            guard current.accepts(fetched.source) else { throw AntigravityStatuslineError.invalidSnapshot }
+            publishCLI(fetched, error: nil)
+        } catch is CancellationError {
+            let current = geminiSettingsProvider()
+            if generation == geminiRefreshGeneration, current.usesCLIStatusline {
+                isRefreshingCLIStatusline = false
+                publishCLIViewState()
+            }
+        } catch {
+            let current = geminiSettingsProvider()
+            guard generation == geminiRefreshGeneration, current.dataSource == requested.dataSource else { return }
+            guard current.isEnabled else { disableGeminiModels(); return }
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let preserved = (try? client.loadLocalSnapshot()).flatMap { current.accepts($0.source) ? $0 : nil } ?? fallbackSnapshot
+            publishCLI(preserved, error: message)
+        }
     }
 
     /// 按显式来源刷新；完成后同时核对当前选择和代次，禁止已取消的旧任务发布。
@@ -1036,9 +1150,9 @@ final class UsageViewModel: ObservableObject {
 
     /// 既有旧源才合并共享缓存；CLI 快照可以没有 Codex 账号或网络数据而独立显示。
     private func refreshGeminiModels() async {
-        // CLI 入口只读本地状态，即使读取期间切回旧来源也不会代替旧源保存共享缓存。
+        // CLI 入口独立于 Codex 共享缓存；自动档切入时若快照已过期或缺失则顺便触发一次主动拉取。
         if geminiSettingsProvider().usesCLIStatusline {
-            await refreshCLIStatuslineIfSelected()
+            await refreshCLIStatuslineOnOpen()
             return
         }
         let refreshed = await refreshGeminiSnapshotIfEnabled()
@@ -1065,6 +1179,7 @@ final class UsageViewModel: ObservableObject {
         geminiRefreshGeneration += 1
         geminiRefreshTask?.cancel()
         geminiRefreshTask = nil
+        geminiRefreshTaskIsActive = false
         cliRawSnapshot = nil
         cliLastCheckedAt = nil
         isRefreshingCLIStatusline = false
@@ -1151,7 +1266,7 @@ final class UsageViewModel: ObservableObject {
         }
     }
 
-    /// 独立维护 CLI 五分钟读取任务；自动档之间切换不会重启本地计时，手动档不保留定时读取。
+    /// 独立维护 CLI 五分钟刷新任务；自动档在启动及每五分钟对过期快照主动拉取，手动档仅读本地不后台启动进程。
     private func reconcileCLIReadLoop(requestInitial: Bool = true) {
         let enabled = geminiSettingsProvider().usesCLIStatusline
         let interval = enabled ? AntigravityLocalRefresh.interval(for: refreshCadenceProvider()) : nil
@@ -1162,9 +1277,10 @@ final class UsageViewModel: ObservableObject {
         guard enabled else { return }
         if requestInitial && !wasEnabled {
             let requestedGeneration = geminiRefreshGeneration
+            let initialMode: AntigravityCLIRefreshMode = interval == nil ? .localOnly : .ifStale
             Task { [weak self] in
                 guard let self, self.geminiRefreshGeneration == requestedGeneration else { return }
-                await self.refreshCLIStatuslineIfSelected()
+                await self.refreshCLIStatuslineIfSelected(mode: initialMode)
             }
         }
         guard let interval else { return }
@@ -1173,7 +1289,7 @@ final class UsageViewModel: ObservableObject {
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: interval) } catch { return }
                 guard !Task.isCancelled, self != nil else { return }
-                await self?.refreshCLIStatuslineIfSelected()
+                await self?.refreshCLIStatuslineIfSelected(mode: .ifStale)
             }
         }
     }

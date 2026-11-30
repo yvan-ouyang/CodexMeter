@@ -228,6 +228,7 @@ struct SettingsView: View {
     @State private var cliPreviewSnapshot: GeminiModelsSnapshot?
     @State private var cliPreviewError: String?
     @State private var cliLastCheckedAt: Date?
+    @State private var cliIsRefreshing = false
     @State private var statuslineInstallation = AntigravityStatuslineInstaller.status()
     @State private var statuslineInstallationMessage: String?
     @State private var launchAtLoginEnabled = false
@@ -321,6 +322,7 @@ struct SettingsView: View {
             cliPreviewSnapshot = selected.usesCLIStatusline ? notification.object as? GeminiModelsSnapshot : nil
             cliPreviewError = selected.usesCLIStatusline ? notification.userInfo?["error"] as? String : nil
             cliLastCheckedAt = selected.usesCLIStatusline ? notification.userInfo?["checkedAt"] as? Date : nil
+            cliIsRefreshing = selected.usesCLIStatusline ? (notification.userInfo?["isRefreshing"] as? Bool ?? false) : false
         }
     }
 
@@ -996,7 +998,7 @@ struct SettingsView: View {
                 )
                 SettingsPickerRow(
                     title: "数据来源",
-                    subtitle: "CLI Statusline 仅读取官方 CLI 写入的本地额度，不主动查询 Google。",
+                    subtitle: "CLI Statusline 通过已登录的官方 agy CLI 自动刷新实时额度，也兼容终端 Statusline 回调。",
                     selection: geminiBinding($geminiDataSource, key: GeminiModelsPreferenceKeys.dataSource),
                     options: ([GeminiModelsDataSource.legacy, .cliStatusline] + (geminiDataSource == GeminiModelsDataSource.unavailable.rawValue ? [.unavailable] : [])).map { ($0.rawValue, $0.title) }
                 )
@@ -1030,6 +1032,24 @@ struct SettingsView: View {
 
             if geminiModelsEnabled {
                 Section {
+                    if geminiDataSource == GeminiModelsDataSource.cliStatusline.rawValue {
+                        HStack {
+                            Text(antigravityText("实时配额预览", "Live quota preview"))
+                                .font(.callout.weight(.medium))
+                            Spacer()
+                            if cliIsRefreshing {
+                                ProgressView().controlSize(.small)
+                            }
+                            Button(antigravityText("立即刷新额度", "Refresh quota now")) {
+                                NotificationCenter.default.post(
+                                    name: .antigravityCLIStatuslineRefreshRequested,
+                                    object: nil,
+                                    userInfo: ["forceActive": true]
+                                )
+                            }
+                            .disabled(cliIsRefreshing)
+                        }
+                    }
                     GeminiModelsSection(
                         geminiSettings: GeminiModelsSettings(defaults: MenuBarDisplaySettings.sharedDefaults),
                         displaySettings: currentSettings,
@@ -1039,7 +1059,8 @@ struct SettingsView: View {
                         formatter: UsageFormatter(language: activeLanguage),
                         resetTimeDisplayStyle: currentPopoverSettings.resetTimeDisplayStyle,
                         onPaceMarkerHoverChange: { _, _ in },
-                        cliLastCheckedAt: cliLastCheckedAt
+                        cliLastCheckedAt: cliLastCheckedAt,
+                        compact: false
                     )
                 }
             }
@@ -1048,7 +1069,7 @@ struct SettingsView: View {
 
             Section {
                 Text(localized(geminiDataSource == GeminiModelsDataSource.cliStatusline.rawValue
-                    ? "CLI 运行或正常刷新额度时才可能更新快照；退出后保留上次观测。此来源不参与额度通知、彩带或自动查询。"
+                    ? "CLI 模式在自动档每 5 分钟通过官方 agy CLI 静默刷新实时额度，手动档点击「刷新」立即拉取；不发消息、不消耗 Token。此来源不参与旧版额度通知与彩带。"
                     : "配额优先读取正在运行的 Antigravity，本地服务不可用时尝试已保存的 Google OAuth。"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -1064,7 +1085,7 @@ struct SettingsView: View {
         Section(antigravityText("Powertools 本机用量", "Powertools local usage")) {
             SettingsToggleRow(
                 title: antigravityText("启用 Powertools 本机统计", "Enable Powertools local usage"),
-                subtitle: antigravityText("默认关闭；只读桌面用量和价格缓存，与配额来源及模型配额组无关。", "Off by default; reads only desktop usage and price caches, independently of quota source and model group."),
+                subtitle: antigravityText("默认关闭；只读桌面与 CLI 的 Powertools 统计缓存，并按公开单价折算 USD / CNY。", "Off by default; reads desktop and CLI Powertools usage caches and estimates API equivalent cost in USD / CNY."),
                 isOn: Binding(
                     get: { powertoolsStore.isEnabled },
                     set: { powertoolsStore.setEnabled($0) }
@@ -1180,6 +1201,7 @@ struct SettingsView: View {
         cliPreviewSnapshot = nil
         cliPreviewError = nil
         cliLastCheckedAt = nil
+        cliIsRefreshing = false
     }
 
     /// Codex 页优先展示费用与用量，沿用共享快照；低频连接和诊断入口放在统计之后。

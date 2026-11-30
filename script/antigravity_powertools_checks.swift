@@ -154,5 +154,33 @@ run("PT-02 空/损坏与超限、异常链接") {
     do { _ = try PowertoolsUsageReader(directoryURL: ancestorLink.appendingPathComponent("one/two/three/four")).load(now:now,calendar:calendar) } catch { refused = true }
     try expect(refused,"祖先链接同样必须拒绝")
 }
+run("PT-03 合并桌面与 CLI 缓存、跨源去重、附加源容错与 fx-rate 汇率") {
+    let (_, _, _) = try fixture("merge-desktop", rows: [a, c], prices: catalog)
+    let desktopDir = root.appendingPathComponent("merge-desktop", isDirectory: true)
+    let cliDir = root.appendingPathComponent("merge-cli", isDirectory: true)
+    try FileManager.default.createDirectory(at: cliDir, withIntermediateDirectories: true)
+    try JSONSerialization.data(withJSONObject: [b, a]).write(to: cliDir.appendingPathComponent("usage-history-cache.json"))
+    let fxPayload: [String: Any] = ["usdToCny": 7.15, "updatedAt": "2026-11-30T03:00:00Z"]
+    try JSONSerialization.data(withJSONObject: fxPayload).write(to: desktopDir.appendingPathComponent("fx-rate.json"))
+
+    let merged = try PowertoolsUsageReader(directoryURL: desktopDir, additionalUsageDirectoryURLs: [cliDir]).load(now: now, calendar: calendar)
+    let week = merged.summary(for: .sevenDays, now: now)
+    try expect(merged.includesCLISource && merged.additionalSourceIssue == nil, "合并 CLI 记录并标记来源")
+    try expect(merged.sourceRecordCount == 4 && merged.duplicateRecordCount == 1, "跨源重复事件必须准确去重")
+    try expect(week.totals.recordCount == 3 && week.totals.totalTokens == 13600000 && near(week.totals.estimatedCostUSD, 29.50), "桌面 + CLI 合并总额精确")
+    try expect(merged.exchangeRate?.source == .powertoolsCache && near(merged.exchangeRate?.usdToCny, 7.15), "读取 Powertools 缓存汇率")
+
+    // CLI 目录缺失不影响主桌面统计
+    let missingCLI = root.appendingPathComponent("merge-cli-missing", isDirectory: true)
+    let desktopOnly = try PowertoolsUsageReader(directoryURL: desktopDir, additionalUsageDirectoryURLs: [missingCLI]).load(now: now, calendar: calendar)
+    try expect(!desktopOnly.includesCLISource && desktopOnly.additionalSourceIssue == nil && desktopOnly.summary(for: .retained, now: now).totals.recordCount == 2, "缺失 CLI 缓存应安静降级为仅桌面")
+
+    // CLI 缓存损坏或非法汇率不破坏桌面主数据
+    try Data("{broken".utf8).write(to: cliDir.appendingPathComponent("usage-history-cache.json"))
+    try JSONSerialization.data(withJSONObject: ["usdToCny": true]).write(to: desktopDir.appendingPathComponent("fx-rate.json"))
+    let resilient = try PowertoolsUsageReader(directoryURL: desktopDir, additionalUsageDirectoryURLs: [cliDir]).load(now: now, calendar: calendar)
+    try expect(resilient.additionalSourceIssue != nil && resilient.exchangeRate == nil, "损坏 CLI 缓存与非法汇率分别独立降级")
+    try expect(resilient.summary(for: .retained, now: now).totals.recordCount == 2, "主桌面记录保持可用")
+}
 print("Powertools core: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)
