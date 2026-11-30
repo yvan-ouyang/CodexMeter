@@ -31,6 +31,10 @@ type(scope): subject
 ## 3. 开发规范
 修改完代码需要安装并测试
 
+### 3.1 本机运行与 Intel 测试包
+
+接手前先阅读 [本机使用、开发与 Intel 测试包交接](docs/local-macos14-intel.md)，其中记录当前机器的 macOS 14 / Intel / CLT 限制、可用合成测试、专用 fork CI、已安装包验证和回滚方式，以及 Antigravity 额度的未解决项。先重新核实环境与当前分支；这台机器没有完整 Xcode 时，用自己的 `codex/macos14-intel-test` 测试分支的专用工作流，不直接执行默认会创建正式 Release 的 `script/package_release.sh`。文档中的历史授权和成功构建不等于本次新任务的提交、推送、安装或发布授权。
+
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 

@@ -4,6 +4,8 @@
 
 当前 README 按最新代码和 UI 更新维护。截图来自实际运行中的 CodexMeter，已去除账户标识、项目名、Token 和成本等本机操作信息；额度数字仅用于说明布局。
 
+**本机使用与开发交接（Intel / macOS 14）**：当前实际安装版本、CLT 环境限制、fork CI 打包、安装核验、回滚及未解决的 Antigravity 实时额度问题，见 [本机使用、开发与 Intel 测试包交接](docs/local-macos14-intel.md)。接手当前测试分支时优先阅读此文档，不直接执行正式发布脚本。
+
 ![CodexMeter 下拉面板](docs/images/codexmeter-menubar.png)
 
 ![CodexMeter 下拉面板](docs/images/codexmeter-popover1.png)
@@ -95,25 +97,25 @@ CodexMeter 以只读方式读取当前 `CODEX_HOME` 下的 Codex 状态库、会
 
 ## 安装与替换
 
-1. 从 [GitHub Releases](https://github.com/jinsihou19/CodexMeter/releases/latest) 下载最新 Universal DMG。
-2. 打开 DMG，将 `CodexMeter.app` 拖入“应用程序”，确认替换旧版本。
-3. 首次启动若被 Gatekeeper 拦截，在 Finder 中右键应用并选择“打开”。
+### 正式 Universal 版本（macOS 15.0 或更新版本）
 
-手动拖拽 DMG 时，Finder 只负责复制 App，不会执行仓库里的安装脚本。更新前请先从菜单栏退出旧版，再拖拽并确认替换；否则旧实例仍可能占用菜单栏，产生多个图标。
+1. 从 [GitHub Releases](https://github.com/jinsihou19/CodexMeter/releases/latest) 下载符合本机系统要求的 Universal DMG。
+2. 核实来源、签名及兼容性，退出正在运行的 CodexMeter 并备份旧包。
+3. 打开 DMG，在 Finder 中将 `CodexMeter.app` 拖入“应用程序”，确认替换旧版本，然后启动新包。
 
-本机发布脚本会自动结束正在运行的 `CodexMeter`、旧版 `CodexUsage` 和 Widget 进程，等待退出后删除旧包，再安装并启动唯一的 `/Applications/CodexMeter.app`：
+手动拖拽 DMG 时，Finder 只负责复制 App，不会执行仓库里的安装脚本。若旧实例没有退出，可能出现多个菜单栏图标。不要为了安装测试包而全局关闭 Gatekeeper 或 SIP。
 
-```bash
-CODEX_PUBLISH_RELEASE=0 CODEX_INSTALL_LOCAL=1 bash script/package_release.sh
-```
+### 当前本机 Intel macOS 14 测试版本
 
-系统要求：macOS 15.0 或更新版本。
+正式 Universal 包含 x86_64 也不保证兼容 macOS 14。当前测试分支通过自己的 fork CI 覆盖所有目标最低系统为 14.0，单独生成 Intel DMG，不发布 Release。
+
+本机实际可用包、启动命令、测试/打包、安装核验和旧版回滚见 [Intel 本机交接指南](docs/local-macos14-intel.md)。由于当前机器只有旧版 Command Line Tools，没有完整 Xcode，优先使用该指南的专用 CI 路径，而不是运行正式发布脚本。
 
 ### 首次使用
 
 - Codex 额度从 `CODEX_HOME/auth.json` 或 `~/.codex/auth.json` 读取现有登录状态；应用不会替你登录，也不会保存认证 token 副本。
 - 本机统计需要当前用户可以读取 Codex 状态库；数据库不存在或 schema 不兼容时，网络额度仍可正常使用。
-- Antigravity 为可选功能；开启后会优先探测本地服务，必要时再使用已有 Google OAuth 配置。
+- Antigravity 为可选功能；只有选择原有本地服务 / OAuth 来源时才走相应旧路径。当前 Intel 测试机使用 CLI Statusline 与独立 Powertools 本机统计，配置、时间语义与已知额度限制见 [本机交接指南](docs/local-macos14-intel.md#2-日常使用已经安装的-app)。
 - 活动样式默认为“无”。在“设置 → 菜单栏”选择其他活动样式后，未安装时可点击“活动钩子”右侧的“安装”；安装完成后显示“已安装”和信任说明。无需 Python、复制脚本或手动启动服务，所有本机项目通用。
 
 ### 标识迁移
@@ -154,7 +156,7 @@ Astra 支持缓存读取、缓存写入、272K 输入阈值和日志明确记录
 ### 其他网络数据
 
 - Codex Radar 读取 <https://codexradar.com/data/codex-four-task-results.json>，按官网口径展示庞贝、综合题、鹈鹕和糖果的加权总分，满分 150。菜单栏按家族展示最新版及各档成绩，并标注上游分数更新时间。四题快照单独缓存，不与旧三题分数混用。
-- Antigravity 额度优先读取本地服务；本地服务不可用时才尝试已有 Google OAuth 配置。
+- Antigravity 的原有额度来源会优先读取本地服务，再按旧行为使用已有 Google OAuth 配置；选择 CLI Statusline 后仅使用独立本地快照，不回退旧请求路径。
 - 活动 Hook 只写入轻量状态，不包含 prompt、transcript 或工具输出。
 
 ## 自动更新
@@ -171,14 +173,14 @@ Sparkle 默认每天检查一次更新，也可以在“设置 → 关于 → �
 
 ## 开发
 
-项目使用 Xcode、Swift 6、AppKit、SwiftUI 与 WidgetKit。
+项目使用 Xcode、Swift 6、AppKit、SwiftUI 与 WidgetKit。下面的完整工程命令需要完整 Xcode；当前 Intel macOS 14 / CLT 机器的可运行合成测试、兼容构建和 fork CI 命令见 [本机交接指南](docs/local-macos14-intel.md#3-开发和测试)。
 
 ```bash
 xcodebuild -project CodexMeter.xcodeproj -scheme CodexMeter -destination 'platform=macOS' test CODE_SIGNING_ALLOWED=NO
 xcodebuild -project CodexMeter.xcodeproj -scheme CodexMeter -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
 ```
 
-运行真实用量接口集成测试：
+真实用量接口集成测试需要当前用户的正常认证状态以及本次明确授权，普通本地开发、文档修改和测试包 CI 不开启：
 
 ```bash
 xcodebuild -project CodexMeter.xcodeproj -scheme CodexMeter -destination 'platform=macOS' test CODE_SIGNING_ALLOWED=NO CODEX_USAGE_RUN_INTEGRATION=1
@@ -186,7 +188,9 @@ xcodebuild -project CodexMeter.xcodeproj -scheme CodexMeter -destination 'platfo
 
 ## 打包与发布
 
-推荐在 GitHub 仓库的 Actions 页面手动运行“打包并发布 CodexMeter”。工作流会自动选择递增构建号、构建 Universal DMG、创建 Release，并把已签名的 `appcast.xml` 部署到 Pages。首次使用前，需要在仓库 Actions Secret 中配置 `SPARKLE_PRIVATE_KEY`。
+**仅需本机 Intel 测试包时，使用 [专用 fork CI 指南](docs/local-macos14-intel.md#4-推荐打包路径自己的-fork-上生成-macos-14-intel-测试包)**。以下内容属于正式发布流程，不应用来触发普通测试构建：`package_release.sh` 默认会安装并创建 Release，目标为上游仓库；关闭发布后仍有 Universal 构建、appcast 及版本推进逻辑。
+
+正式发布时，经明确授权后在 GitHub 仓库的 Actions 页面手动运行“打包并发布 CodexMeter”。工作流会自动选择递增构建号、构建 Universal DMG、创建 Release，并把已签名的 `appcast.xml` 部署到 Pages。首次使用前，需要在仓库 Actions Secret 中配置 `SPARKLE_PRIVATE_KEY`。
 
 本机发布需要工作区已经提交并推送，且本机已安装、登录 [GitHub CLI](https://cli.github.com/)：
 
@@ -196,7 +200,7 @@ bash script/package_release.sh
 
 需要指定新语义版本时，设置 `CODEX_RELEASE_VERSION` 环境变量，格式为 `MAJOR.MINOR.PATCH`。
 
-发布产物命名为 `CodexMeter-<version>-<build>-universal.dmg`。语义版本使用 `MAJOR.MINOR.PATCH`，构建号单调递增；只有构建、安装和远程发布全部成功后才推进下一构建号。
+发布产物命名为 `CodexMeter-<version>-<build>-universal.dmg`。语义版本使用 `MAJOR.MINOR.PATCH`，构建号单调递增；正式脚本在所有被选择的流程成功后推进下一构建号（即使关闭安装和远程发布也会推进）。专用 Intel 测试工作流不推进构建号。
 
 ## Codex Hook
 

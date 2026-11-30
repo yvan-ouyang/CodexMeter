@@ -1,3 +1,7 @@
+# 本仓库接手入口
+
+先遵守 [AGENTS.md](AGENTS.md)，并阅读 [本机使用、开发与 Intel 测试包交接](docs/local-macos14-intel.md)。当前 Intel macOS 14 机器只有旧版 Command Line Tools：完整测试和兼容 DMG 使用自己的 fork 测试工作流，不能把正式发布脚本作为普通本机测试入口。交接文档包含可复用的安装包、校验与回滚方法、现有数据源以及尚未解决的 Antigravity 实时额度限制。提交、推送、安装和发布按本次用户授权执行。
+
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 
