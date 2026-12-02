@@ -2,10 +2,11 @@
 import Foundation
 import CodexMeterShared
 
-/// 区分 CLI 额度刷新的触发语义：仅读本地文件、过期时主动拉取，或立即通过官方 CLI 刷新。
+/// 区分 CLI 额度刷新的触发语义：仅读本地文件、过期或超过指定年龄时主动拉取，或立即通过官方 CLI 刷新。
 enum AntigravityCLIRefreshMode: Sendable, Equatable {
     case localOnly
     case ifStale
+    case ifOlderThan(TimeInterval)
     case forceActive
 }
 

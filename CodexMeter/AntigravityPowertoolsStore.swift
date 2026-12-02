@@ -7,9 +7,17 @@ import CodexMeterShared
 /// 本地读取周期独立于 Codex 供应商网络；仍尊重全局手动模式不后台读取的约定。
 enum AntigravityLocalRefresh {
     static let intervalNanoseconds: UInt64 = 300_000_000_000
+    // CLI 主动刷新间隔设为 4 分钟（240 秒），提前于 5 分钟陈旧阈值更新，避免在正常周期边界闪现过期警告。
+    static let cliActiveIntervalNanoseconds: UInt64 = 240_000_000_000
+
     /// 自动档一律五分钟本地检查，手动档仅启动与显式交互读取。
     static func interval(for cadence: UsageRefreshCadence) -> UInt64? {
         cadence.intervalNanoseconds == nil ? nil : intervalNanoseconds
+    }
+
+    /// CLI 自动档每四分钟后台静默刷新一次；手动档绝不安排后台进程。
+    static func cliActiveInterval(for cadence: UsageRefreshCadence) -> UInt64? {
+        cadence.intervalNanoseconds == nil ? nil : cliActiveIntervalNanoseconds
     }
 }
 

@@ -336,5 +336,41 @@ run("AG-05 主动 CLI 探针路径解析、同账号保留套餐、原子抓帧�
     try expect(notInstalled, "缺少 agy 时应返回 cliNotInstalled")
 }
 
+run("AG-06 系统代理优先 SOCKS5、HTTP 兜底、IPv6 转义与显式代理保全") {
+    // 1. 混合端口同时开启 SOCKS 和 HTTP/HTTPS 时，只注入 SOCKS5 避免 Go 走 HTTP CONNECT 卡死
+    let mixed: [String: Any] = [
+        "SOCKSEnable": 1, "SOCKSProxy": "127.0.0.1", "SOCKSPort": 7897,
+        "HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 7897,
+        "HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7897,
+        "ExceptionsList": ["127.0.0.1", "localhost", "<local>", "*.local"]
+    ]
+    let mixedEnv = AntigravityStatuslineCLIProber.systemProxyEnvironment(from: mixed)
+    try expect(mixedEnv["ALL_PROXY"] == "socks5://127.0.0.1:7897" && mixedEnv["all_proxy"] == "socks5://127.0.0.1:7897", "混合端口应优先注入 SOCKS5")
+    try expect(mixedEnv["HTTP_PROXY"] == nil && mixedEnv["HTTPS_PROXY"] == nil, "开启 SOCKS 时不注入 HTTP/HTTPS 避免抢占优先级")
+    try expect(mixedEnv["NO_PROXY"] == "127.0.0.1,localhost,*.local", "应过滤 <local> 占位符")
+
+    // 2. 仅开启 HTTP/HTTPS 且使用 IPv6 主机时正确加方括号
+    let httpOnly: [String: Any] = [
+        "HTTPEnable": 1, "HTTPProxy": "::1", "HTTPPort": 8080,
+        "HTTPSEnable": 1, "HTTPSProxy": "::1", "HTTPSPort": 8443
+    ]
+    let httpEnv = AntigravityStatuslineCLIProber.systemProxyEnvironment(from: httpOnly)
+    try expect(httpEnv["HTTP_PROXY"] == "http://[::1]:8080" && httpEnv["HTTPS_PROXY"] == "http://[::1]:8443", "仅 HTTP/HTTPS 时分别注入并转义 IPv6")
+
+    // 3. GUI 空代理环境自动合入系统代理；若外部已显式设置代理则绝不覆盖
+    let guiMerged = AntigravityStatuslineCLIProber.buildEnvironment(
+        base: ["HOME": "/tmp", "PATH": "/usr/bin:/bin"],
+        binaryDirectory: "/Users/test/.local/bin",
+        systemProxies: mixedEnv
+    )
+    try expect(guiMerged["ALL_PROXY"] == "socks5://127.0.0.1:7897", "GUI 环境缺失代理时自动注入系统代理")
+    let explicitKept = AntigravityStatuslineCLIProber.buildEnvironment(
+        base: ["HOME": "/tmp", "HTTPS_PROXY": "http://127.0.0.1:9999"],
+        binaryDirectory: "/Users/test/.local/bin",
+        systemProxies: mixedEnv
+    )
+    try expect(explicitKept["HTTPS_PROXY"] == "http://127.0.0.1:9999" && explicitKept["ALL_PROXY"] == nil, "已有显式代理时不得被系统代理覆盖")
+}
+
 print("Statusline core: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

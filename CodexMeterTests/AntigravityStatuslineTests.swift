@@ -261,11 +261,18 @@ final class AntigravityStatuslineTests: XCTestCase {
         let countWhileFresh = await probeControl.callCount
         XCTAssertEqual(countWhileFresh, 1)
 
+        // 超过 3 分钟但未满 5 分钟过期阈值时，自动档打开面板也会提前主动刷新，避免跨过边界闪黄。
+        try local.receive(Self.payload(), at: Date().addingTimeInterval(-200))
+        await vm.refreshCLIStatuslineOnOpen()
+        let countAfterProactive = await probeControl.callCount
+        XCTAssertEqual(countAfterProactive, 2)
+        XCTAssertEqual(vm.geminiSnapshot?.groups.first?.windows.first?.remainingPercent, 88)
+
         // 显式点击刷新（forceActive）即使新鲜也会拉取；失败时保留上次 88% 快照并附带错误提示。
         await probeControl.setShouldFail(true)
         await vm.refreshCLIStatuslineIfSelected(mode: .forceActive)
         let countAfterForce = await probeControl.callCount
-        XCTAssertEqual(countAfterForce, 2)
+        XCTAssertEqual(countAfterForce, 3)
         XCTAssertEqual(vm.geminiSnapshot?.groups.first?.windows.first?.remainingPercent, 88)
         XCTAssertNotNil(vm.geminiErrorMessage)
     }

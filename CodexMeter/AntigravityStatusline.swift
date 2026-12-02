@@ -2,6 +2,7 @@
 import Foundation
 import CoreFoundation
 import Darwin
+import SystemConfiguration
 
 /// 仅保存官方已知额度桶的可展示字段；不保存原始 Statusline JSON 或会话内容。
 struct AntigravityStatuslineBucket: Codable, Equatable {
@@ -458,7 +459,8 @@ enum AntigravityStatuslineInstaller {
 /// 通过官方 `agy` CLI 的会话级 `--settings` 短时拉起并收取最新 Statusline 额度帧；
 /// 不发送模型消息、不修改全局 CLI 配置、不触碰认证文件，收到有效配额后立即终止整个子进程组并清理临时目录。
 struct AntigravityStatuslineCLIProber {
-    static let defaultTimeoutSeconds: TimeInterval = 12.0
+    // 慢网或跨国链路下冷启动可能串行发起多次官方认证/配额接口，45 秒上限兼顾高成功率与后台不阻塞 UI。
+    static let defaultTimeoutSeconds: TimeInterval = 45.0
     private static let partialSettleSeconds: TimeInterval = 0.35
     private static let terminationGraceSeconds: TimeInterval = 1.5
 
@@ -466,18 +468,21 @@ struct AntigravityStatuslineCLIProber {
     let homeDirectory: URL
     let environment: [String: String]
     let timeoutSeconds: TimeInterval
+    let inheritSystemProxy: Bool
 
-    /// 允许测试注入模拟可执行文件与隔离目录；运行期默认自动探测本机官方 `agy` 安装位置。
+    /// 允许测试注入模拟可执行文件与隔离目录；运行期默认自动探测本机官方 `agy` 安装位置并透传 macOS 系统代理。
     init(
         executableURL: URL? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        timeoutSeconds: TimeInterval = AntigravityStatuslineCLIProber.defaultTimeoutSeconds
+        timeoutSeconds: TimeInterval = AntigravityStatuslineCLIProber.defaultTimeoutSeconds,
+        inheritSystemProxy: Bool = true
     ) {
         self.executableURL = executableURL
         self.homeDirectory = homeDirectory
         self.environment = environment
         self.timeoutSeconds = max(0.5, timeoutSeconds)
+        self.inheritSystemProxy = inheritSystemProxy
     }
 
     /// 解析官方 `agy` 可执行路径；显式覆盖常见用户安装目录，避免 macOS GUI 进程缺少 `~/.local/bin` 导致找不到命令。
@@ -560,11 +565,16 @@ struct AntigravityStatuslineCLIProber {
             _ = fcntl(masterFD, F_SETFL, currentFlags | O_NONBLOCK)
         }
 
+        let systemProxies = inheritSystemProxy ? Self.currentSystemProxyEnvironment() : [:]
         let pid = try Self.spawnIsolated(
             executable: binary,
             arguments: [binary.path, "--settings", settingsFile.path, "--log-file", "/dev/null"],
             workingDirectory: cwdDir,
-            environment: Self.buildEnvironment(base: environment, binaryDirectory: binary.deletingLastPathComponent().path),
+            environment: Self.buildEnvironment(
+                base: environment,
+                binaryDirectory: binary.deletingLastPathComponent().path,
+                systemProxies: systemProxies
+            ),
             slaveFD: slaveFD,
             masterFD: masterFD
         )
@@ -737,8 +747,69 @@ struct AntigravityStatuslineCLIProber {
         _ = waitpid(pid, &status, 0)
     }
 
-    /// 为非交互 PTY 探针准备最小终端环境变量，同时保留既有登录凭据定位所需的 HOME/PATH。
-    private static func buildEnvironment(base: [String: String], binaryDirectory: String) -> [String: String] {
+    /// 读取当前 macOS 系统动态代理配置，补齐 LaunchServices 启动的 GUI 进程默认缺失的代理环境变量。
+    static func currentSystemProxyEnvironment() -> [String: String] {
+        guard let raw = SCDynamicStoreCopyProxies(nil) as? [String: Any] else { return [:] }
+        return systemProxyEnvironment(from: raw)
+    }
+
+    /// 将 macOS 系统代理字典转换为 Go CLI 可识别的环境变量；SOCKS 与 HTTP 同开时优先仅注入 SOCKS5，避免混合端口 HTTP CONNECT 阻塞。
+    static func systemProxyEnvironment(from proxies: [String: Any]) -> [String: String] {
+        var result: [String: String] = [:]
+        func hostPort(_ enableKey: String, _ hostKey: String, _ portKey: String) -> (String, Int)? {
+            guard let enabled = proxies[enableKey] as? NSNumber, enabled.intValue != 0,
+                  let rawHost = proxies[hostKey] as? String else { return nil }
+            let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !host.isEmpty,
+                  let portNumber = proxies[portKey] as? NSNumber,
+                  CFGetTypeID(portNumber) != CFBooleanGetTypeID(),
+                  (1...65535).contains(portNumber.intValue) else { return nil }
+            let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+            return (formattedHost, portNumber.intValue)
+        }
+
+        if let (host, port) = hostPort(kSCPropNetProxiesSOCKSEnable as String,
+                                       kSCPropNetProxiesSOCKSProxy as String,
+                                       kSCPropNetProxiesSOCKSPort as String) {
+            let value = "socks5://\(host):\(port)"
+            result["all_proxy"] = value
+            result["ALL_PROXY"] = value
+        } else {
+            if let (host, port) = hostPort(kSCPropNetProxiesHTTPEnable as String,
+                                           kSCPropNetProxiesHTTPProxy as String,
+                                           kSCPropNetProxiesHTTPPort as String) {
+                let value = "http://\(host):\(port)"
+                result["http_proxy"] = value
+                result["HTTP_PROXY"] = value
+            }
+            if let (host, port) = hostPort(kSCPropNetProxiesHTTPSEnable as String,
+                                           kSCPropNetProxiesHTTPSProxy as String,
+                                           kSCPropNetProxiesHTTPSPort as String) {
+                let value = "http://\(host):\(port)"
+                result["https_proxy"] = value
+                result["HTTPS_PROXY"] = value
+            }
+        }
+
+        if !result.isEmpty, let exceptions = proxies[kSCPropNetProxiesExceptionsList as String] as? [String] {
+            let cleaned = exceptions
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("<") }
+            if !cleaned.isEmpty {
+                let joined = cleaned.joined(separator: ",")
+                result["no_proxy"] = joined
+                result["NO_PROXY"] = joined
+            }
+        }
+        return result
+    }
+
+    /// 为非交互 PTY 探针准备最小终端环境变量，同时保留既有登录凭据定位所需的 HOME/PATH，并在未显式设置代理时透传系统代理。
+    static func buildEnvironment(
+        base: [String: String],
+        binaryDirectory: String,
+        systemProxies: [String: String] = [:]
+    ) -> [String: String] {
         var env = base
         env["TERM"] = "xterm-256color"
         env["COLUMNS"] = "80"
@@ -749,6 +820,18 @@ struct AntigravityStatuslineCLIProber {
             env["PATH"] = "\(binaryDirectory):\(existing)"
         } else {
             env["PATH"] = standardPath
+        }
+        let explicitProxyKeys = ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
+        let hasExplicitProxy = explicitProxyKeys.contains { key in
+            guard let value = env[key] else { return false }
+            return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if !hasExplicitProxy {
+            for (key, value) in systemProxies {
+                if env[key] == nil || env[key]?.isEmpty == true {
+                    env[key] = value
+                }
+            }
         }
         return env
     }

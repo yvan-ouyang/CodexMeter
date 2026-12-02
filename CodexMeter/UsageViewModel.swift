@@ -968,11 +968,11 @@ final class UsageViewModel: ObservableObject {
         scheduleCLIProjection()
     }
 
-    /// 打开下拉面板时：自动档在快照缺失或已满五分钟过期时触发官方 CLI 主动刷新，手动档仅读本地快照。
+    /// 打开下拉面板时：自动档在快照缺失或距上次观测满 3 分钟时提前主动刷新，手动档仅读本地快照。
     func refreshCLIStatuslineOnOpen() async {
-        let mode: AntigravityCLIRefreshMode = AntigravityLocalRefresh.interval(for: refreshCadenceProvider()) == nil
+        let mode: AntigravityCLIRefreshMode = AntigravityLocalRefresh.cliActiveInterval(for: refreshCadenceProvider()) == nil
             ? .localOnly
-            : .ifStale
+            : .ifOlderThan(180)
         await refreshCLIStatuslineIfSelected(mode: mode)
     }
 
@@ -1019,12 +1019,22 @@ final class UsageViewModel: ObservableObject {
         }
 
         let needsActiveRefresh: Bool
-        if !client.supportsActiveRefresh || mode == .localOnly {
+        if !client.supportsActiveRefresh {
             needsActiveRefresh = false
-        } else if mode == .forceActive {
-            needsActiveRefresh = true
         } else {
-            needsActiveRefresh = fallbackSnapshot.map { AntigravityStatuslinePresentation.isStale($0) } ?? true
+            switch mode {
+            case .localOnly:
+                needsActiveRefresh = false
+            case .forceActive:
+                needsActiveRefresh = true
+            case .ifStale:
+                needsActiveRefresh = fallbackSnapshot.map { AntigravityStatuslinePresentation.isStale($0) } ?? true
+            case .ifOlderThan(let threshold):
+                needsActiveRefresh = fallbackSnapshot.map { snapshot in
+                    let age = Date().timeIntervalSince(snapshot.fetchedAt)
+                    return !age.isFinite || age < 0 || age >= threshold
+                } ?? true
+            }
         }
 
         if !needsActiveRefresh {
@@ -1266,10 +1276,10 @@ final class UsageViewModel: ObservableObject {
         }
     }
 
-    /// 独立维护 CLI 五分钟刷新任务；自动档在启动及每五分钟对过期快照主动拉取，手动档仅读本地不后台启动进程。
+    /// 独立维护 CLI 四分钟自动刷新任务；自动档提前于五分钟过期阈值刷新，手动档仅读本地不后台启动进程。
     private func reconcileCLIReadLoop(requestInitial: Bool = true) {
         let enabled = geminiSettingsProvider().usesCLIStatusline
-        let interval = enabled ? AntigravityLocalRefresh.interval(for: refreshCadenceProvider()) : nil
+        let interval = enabled ? AntigravityLocalRefresh.cliActiveInterval(for: refreshCadenceProvider()) : nil
         guard cliReadEnabled != enabled || cliReadInterval != interval else { return }
         let wasEnabled = cliReadEnabled
         cliReadEnabled = enabled; cliReadInterval = interval
@@ -1277,7 +1287,7 @@ final class UsageViewModel: ObservableObject {
         guard enabled else { return }
         if requestInitial && !wasEnabled {
             let requestedGeneration = geminiRefreshGeneration
-            let initialMode: AntigravityCLIRefreshMode = interval == nil ? .localOnly : .ifStale
+            let initialMode: AntigravityCLIRefreshMode = interval == nil ? .localOnly : .ifOlderThan(180)
             Task { [weak self] in
                 guard let self, self.geminiRefreshGeneration == requestedGeneration else { return }
                 await self.refreshCLIStatuslineIfSelected(mode: initialMode)
@@ -1289,7 +1299,8 @@ final class UsageViewModel: ObservableObject {
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: interval) } catch { return }
                 guard !Task.isCancelled, self != nil else { return }
-                await self?.refreshCLIStatuslineIfSelected(mode: .ifStale)
+                // 4 分钟周期到达时，只要距上次成功采集满 2 分钟即刷新，避免跨过 5 分钟边界闪黄。
+                await self?.refreshCLIStatuslineIfSelected(mode: .ifOlderThan(120))
             }
         }
     }
