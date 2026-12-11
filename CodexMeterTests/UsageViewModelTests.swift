@@ -2728,6 +2728,105 @@ final class UsageViewModelTests: XCTestCase {
         XCTAssertEqual(reloadCount, 1)
     }
 
+    /// 验证 Codex 接口失败（如 401 过期）时，Antigravity 配额仍会独立刷新并合并写入缓存与通知。
+    func testCodexFailureStillRefreshesAndPersistsAntigravityQuota() async throws {
+        let storeDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeDirectory) }
+        let store = UsageSnapshotStore(appGroupIdentifier: "", fallbackDirectory: storeDirectory)
+        try store.save(UsageSnapshot(
+            fetchedAt: Date(timeIntervalSince1970: 1_800_000),
+            rateLimits: Self.emptyRateLimits()
+        ))
+        let freshGemini = GeminiModelsSnapshot(
+            fetchedAt: Date(timeIntervalSince1970: 1_800_120),
+            source: .antigravityCLI,
+            groups: [
+                GeminiQuotaGroup(
+                    id: "gemini-models",
+                    title: "Gemini Models",
+                    windows: [
+                        GeminiQuotaWindow(
+                            bucketId: "gemini-5h",
+                            title: "Five Hour Limit Remaining",
+                            remainingFraction: 0.85,
+                            resetsAt: Date(timeIntervalSince1970: 1_818_000)
+                        )
+                    ]
+                )
+            ]
+        )
+        let fetchCounter = CallCounter()
+        var notifiedSnapshots: [UsageSnapshot] = []
+        var reloadCount = 0
+        let viewModel = UsageViewModel(
+            client: FailingRateLimitClient(),
+            store: store,
+            reloadWidgetTimelines: { reloadCount += 1 },
+            refreshCadenceProvider: { .manual },
+            geminiClient: CountingGeminiClient(snapshot: freshGemini, counter: fetchCounter),
+            geminiSettingsProvider: { GeminiModelsSettings(isEnabled: true, showsInMenuBar: true) },
+            processUsageNotifications: { notifiedSnapshots.append($0) },
+            localCodexUsageLoader: { nil },
+            localAntigravityUsageLoader: { nil }
+        )
+
+        await viewModel.refresh()
+
+        let fetchCount = await fetchCounter.value
+        XCTAssertEqual(fetchCount, 1)
+        XCTAssertNotNil(viewModel.errorMessage)
+        XCTAssertNil(viewModel.geminiErrorMessage)
+        XCTAssertEqual(viewModel.geminiSnapshot, freshGemini)
+        XCTAssertEqual(viewModel.snapshot?.geminiModels, freshGemini)
+        XCTAssertEqual(try store.load()?.geminiModels, freshGemini)
+        XCTAssertEqual(notifiedSnapshots.last?.geminiModels, freshGemini)
+        XCTAssertEqual(reloadCount, 1)
+    }
+
+    /// 验证本地没有任何 Codex 缓存且 Codex 请求失败时，Antigravity 配额仍能独立发布到界面。
+    func testCodexFailureWithoutCachedSnapshotStillPublishesAntigravityQuota() async throws {
+        let storeDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeDirectory) }
+        let store = UsageSnapshotStore(appGroupIdentifier: "", fallbackDirectory: storeDirectory)
+        let freshGemini = GeminiModelsSnapshot(
+            fetchedAt: Date(timeIntervalSince1970: 1_800_240),
+            source: .antigravityCLI,
+            groups: [
+                GeminiQuotaGroup(
+                    id: "gemini-models",
+                    title: "Gemini Models",
+                    windows: [
+                        GeminiQuotaWindow(
+                            bucketId: "gemini-weekly",
+                            title: "Weekly Limit Remaining",
+                            remainingFraction: 0.79,
+                            resetsAt: Date(timeIntervalSince1970: 2_000_000)
+                        )
+                    ]
+                )
+            ]
+        )
+        let viewModel = UsageViewModel(
+            client: FailingRateLimitClient(),
+            store: store,
+            reloadWidgetTimelines: {},
+            refreshCadenceProvider: { .manual },
+            geminiClient: StubGeminiClient(snapshot: freshGemini),
+            geminiSettingsProvider: { GeminiModelsSettings(isEnabled: true, showsInMenuBar: true) },
+            localCodexUsageLoader: { nil },
+            localAntigravityUsageLoader: { nil }
+        )
+
+        await viewModel.refresh()
+
+        XCTAssertNotNil(viewModel.errorMessage)
+        XCTAssertNil(viewModel.snapshot)
+        XCTAssertNil(viewModel.geminiErrorMessage)
+        XCTAssertEqual(viewModel.geminiSnapshot, freshGemini)
+    }
+
     /// 构造不包含窗口数据的最小额度快照，供刷新协作测试复用。
     private static func emptyRateLimits() -> RateLimitSnapshot {
         RateLimitSnapshot(

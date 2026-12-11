@@ -924,14 +924,19 @@ final class UsageViewModel: ObservableObject {
     }
 
     /// 刷新用量快照并通知设置页同步预览；只有重置卡模块从关到开时才绕过当天缓存。
+    /// Antigravity 配额与 Codex 配额并发独立刷新，避免 Codex 鉴权失败（如 401）短路 Antigravity 更新。
     private func refresh(forceRefreshResetCredits: Bool) async {
         logger.info("Refresh started")
         isRefreshing = true
         defer { isRefreshing = false }
 
+        let geminiTask = Task { [weak self] () -> GeminiModelsSnapshot? in
+            await self?.refreshGeminiSnapshotIfEnabled()
+        }
+
         do {
             let networkSnapshot = try await client.fetchUsageSnapshot(forceRefreshResetCredits: forceRefreshResetCredits)
-            let refreshedGeminiSnapshot = await refreshGeminiSnapshotIfEnabled()
+            let refreshedGeminiSnapshot = await geminiTask.value
             let updatedSnapshot = networkSnapshot.withLocalCodexUsage(
                 localCodexUsage?.summary ?? snapshot?.localCodexUsage
             ).withGeminiModels(refreshedGeminiSnapshot)
@@ -955,12 +960,28 @@ final class UsageViewModel: ObservableObject {
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             logger.error("Refresh failed: \(self.errorMessage ?? "unknown", privacy: .public)")
+            let refreshedGeminiSnapshot = await geminiTask.value
             let restoredCachedSnapshot = snapshot == nil
             if snapshot == nil {
                 snapshot = try? store.load()
             }
-            geminiSnapshot = geminiSnapshot ?? snapshot?.geminiModels
-            if restoredCachedSnapshot, snapshot != nil {
+            var reloadedWidget = false
+            if geminiSettingsProvider().isEnabled {
+                if let currentSnapshot = snapshot,
+                   let refreshedGeminiSnapshot,
+                   currentSnapshot.geminiModels != refreshedGeminiSnapshot
+                {
+                    let updatedSnapshot = currentSnapshot.withGeminiModels(refreshedGeminiSnapshot)
+                    reloadedWidget = persistSnapshotAndReloadWidgetIfNeeded(updatedSnapshot)
+                    snapshot = updatedSnapshot
+                    processUsageNotifications(updatedSnapshot)
+                    NotificationCenter.default.post(name: .usageSnapshotDidChange, object: updatedSnapshot)
+                }
+                geminiSnapshot = refreshedGeminiSnapshot ?? geminiSnapshot ?? snapshot?.geminiModels
+            } else {
+                disableGeminiModels()
+            }
+            if restoredCachedSnapshot, snapshot != nil, !reloadedWidget {
                 // 网络刷新失败但旧缓存可用时，同步恢复额度小组件显示。
                 reloadWidgetTimelines()
             }

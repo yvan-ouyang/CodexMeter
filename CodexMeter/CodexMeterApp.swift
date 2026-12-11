@@ -465,6 +465,7 @@ final class StatusBarController: NSObject {
         observeSettingsNotification(.widgetDisplaySettingsDidChange)
         observeSettingsNotification(.surfaceAppearanceSettingsDidChange)
         observeSettingsNotification(.codexRadarSettingsDidChange)
+        observeSettingsNotification(.geminiModelsSettingsDidChange)
         applySettings()
     }
 
