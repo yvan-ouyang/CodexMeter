@@ -1,0 +1,97 @@
+# 本工作流只为个人修复分支生成 Apple Silicon (arm64) 测试包，不创建 Release、更新 appcast 或推进版本号。
+name: 构建 Apple Silicon (arm64) 测试包
+
+on:
+  push:
+    branches: [fix/antigravity-independent-refresh]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.repository == 'yvan-ouyang/CodexMeter'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: 检出修复分支
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 检查工具链与身份脚本
+        run: |
+          uname -m
+          xcodebuild -version
+          bash script/test_release_version.sh
+          bash script/test_product_identity.sh
+
+      - name: 运行单元测试
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild -project CodexMeter.xcodeproj -scheme CodexMeter \
+            -destination 'platform=macOS' -derivedDataPath build/DerivedData \
+            -resultBundlePath build/Tests.xcresult \
+            CODE_SIGNING_ALLOWED=NO test \
+            | tee build/test.log
+
+      - name: 构建 arm64 应用
+        run: |
+          set -o pipefail
+          xcodebuild -project CodexMeter.xcodeproj -scheme CodexMeter \
+            -configuration Release -destination 'generic/platform=macOS' \
+            -derivedDataPath build/DerivedData SYMROOT="$PWD/build/arm64" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' \
+            PROVISIONING_PROFILE='' PROVISIONING_PROFILE_SPECIFIER='' build \
+            | tee build/release.log
+
+      - name: 校验签名与架构
+        run: |
+          codesign --verify --deep --strict --verbose=2 build/arm64/Release/CodexMeter.app
+          python3 - <<'PY'
+          import pathlib, subprocess
+          app = pathlib.Path('build/arm64/Release/CodexMeter.app')
+          binaries = []
+          for path in app.rglob('*'):
+              if not path.is_file() or path.is_symlink():
+                  continue
+              if 'Mach-O' not in subprocess.check_output(['file', '-b', str(path)], text=True):
+                  continue
+              architectures = subprocess.check_output(['lipo', '-archs', str(path)], text=True).split()
+              assert 'arm64' in architectures, (path, architectures)
+              binaries.append(str(path))
+          assert len(binaries) >= 3, binaries
+          print('已验证 arm64 可执行文件：', *binaries, sep='\n')
+          PY
+
+      - name: 生成测试 DMG
+        run: |
+          mkdir -p build/dmg-root dist
+          ditto build/arm64/Release/CodexMeter.app build/dmg-root/CodexMeter.app
+          ln -s /Applications build/dmg-root/Applications
+          hdiutil create -volname CodexMeter -srcfolder build/dmg-root -format UDZO \
+            "dist/CodexMeter-arm64-${GITHUB_SHA::7}.dmg"
+          hdiutil verify dist/*.dmg
+          shasum -a 256 dist/*.dmg > dist/SHA256SUMS
+
+      - name: 保存测试安装包和校验值
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodexMeter-arm64-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 保存构建与测试日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodexMeter-arm64-build-logs-${{ github.run_id }}
+          path: |
+            build/*.log
+            build/Tests.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
