@@ -804,7 +804,7 @@ final class UsageViewModelTests: XCTestCase {
         XCTAssertTrue(source.contains("Text(\"\\(AppLocalization.string(\"成本\")) \\(Self.currency(estimatedCostUSD))\")"))
         XCTAssertTrue(source.contains("estimatedCostUSD: estimatedCost(for: week)"))
         XCTAssertFalse(source.contains("LocalUsageDashboardPage"))
-        XCTAssertTrue(source.contains("ForEach(LocalUsageHeatmapMode.allCases)"))
+        XCTAssertTrue(source.contains("options: LocalUsageHeatmapMode.allCases"))
         XCTAssertTrue(source.contains("struct LocalMenuUsageHeatmap"))
         XCTAssertFalse(source.contains("private struct LocalUsageTrendChart"))
         XCTAssertTrue(source.contains("let rowCount = 7"))
